@@ -137,12 +137,10 @@ fn save(request: &mut Request) -> Page {
     if previous != version(&current) {
         return error(409, "QuickCSS changed elsewhere.");
     }
-    if css != current {
-        if let Err(error) = styles::set_quick_css(&css) {
-            return self::error(500, &format!("Could not save QuickCSS: {error}"));
-        }
-        #[cfg(windows)]
-        crate::components::gpui::redraw_workspace();
+    if css != current
+        && let Err(error) = styles::set_quick_css(&css)
+    {
+        return self::error(500, &format!("Could not save QuickCSS: {error}"));
     }
     response(200, TEXT, version(&css).into_bytes())
 }

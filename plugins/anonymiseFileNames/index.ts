@@ -124,7 +124,7 @@ definePlugin({
         const nonce = String(request.body.nonce);
         const shown = anonymisedUploads?.() ?? [];
         const names = renamed.get(nonce) ?? attachments.map((attachment, i) =>
-            shown[i] ?? settings.store.anonymiseByDefault ? anonymise(attachment.filename) : attachment.filename);
+            (shown[i] ?? settings.store.anonymiseByDefault) ? anonymise(attachment.filename) : attachment.filename);
         renamed.set(nonce, names);
         if (renamed.size > 20) renamed.delete(renamed.keys().next().value!);
         attachments.forEach((attachment, i) => attachment.filename = names[i]);

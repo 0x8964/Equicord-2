@@ -365,6 +365,7 @@ fn on_attach() {
             timings.run(StartupStep::Settings, || match &settings {
                 Some(Ok(installed)) => {
                     log(&installed.status);
+                    patches::font_loader::start();
                     crate::plugin_api::badges::recognition::start();
                     api::styles::sync_online_themes_async();
                     components::settings::tabs::updater::start();

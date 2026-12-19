@@ -70,6 +70,12 @@ The answers are kept per build, so the second start of the same build does not s
 - `patches/`: one file per hooked or patched Phoenix behavior. The usual shape is a `locate` step, an `install` that returns the status line, and a locator test.
 - `patches/declared.rs`: the patches a plugin declares in its manifest. It keeps the original bytes of every site and puts them back when the plugin is turned off.
 
+### Isolating FontLoader
+
+FontLoader's native hook is disabled by default because it crosses GPUI's Rust-only font and allocator interfaces. To opt in for a manual compatibility test, set `EQUICORD_ENABLE_FONT_LOADER=1` in the Phoenix process environment before starting Discord Phoenix. On PowerShell, use `$env:EQUICORD_ENABLE_FONT_LOADER = '1'`; remove it with `Remove-Item Env:EQUICORD_ENABLE_FONT_LOADER` to restore the safe default. `EQUICORD_DISABLE_FONT_LOADER=1` still explicitly disables the hook and takes precedence over the opt-in. When enabled, the hook is installed during attach, but font settings and downloads are synchronized only after the startup settings step. The skipped hook leaves existing settings untouched and still installs the other Equicord components. Use a fresh process for each run, and verify an actual font change rather than treating a hook status line as proof of compatibility.
+
+The FontLoader resolver hook currently refuses arm64 images until its argument-forwarding validation supports that ABI. The other Equicord components still install.
+
 ## Plugins
 
 - TypeScript plugins live in `plugins/<name>/index.ts`. `plugins/bundle.ts` bundles each one into a single file in `dist/plugins`, with the manifest written as a comment header. `crates/equicord-loader/build.rs` embeds those files into the library.
@@ -87,6 +93,7 @@ Phoenix draws with GPUI, so the settings pages are GPUI elements built by callin
 
 - `components/gpui/` finds those constructors and layouts in the image (`locate.rs`) and wraps them: divs, text, switches, buttons, modals, dropdowns (`mod.rs`, `modal.rs`, `widgets.rs`).
 - `components/settings/mod.rs` adds the Equicord section to the settings sidebar. `components/settings/tabs/` has one file per page: Equicord, Plugins, Updater, Changelog, Cloud, Backup & Restore and Startup Timings.
+- `components/theme_engine.rs` hooks Phoenix's `ManaTheme::current` so the colour tokens translated from enabled CSS themes and QuickCSS become the native GPUI palette. Changes invalidate the palette cache, update opted-in FontLoader state, redraw native surfaces and the workspace, and dispatch `equicord:themes-change` to running plugins.
 
 ## Files on disk
 

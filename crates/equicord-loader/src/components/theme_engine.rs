@@ -12,7 +12,7 @@ use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::api::{settings_model, styles};
 use crate::components::gpui::{self, Gpui};
@@ -113,7 +113,7 @@ static OVERLAY_ROOTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 const ROOT_NAMES: [&[u8]; 2] = [b"gpui_base::root::Root", b"mana_root::root::Root"];
 const OVERLAY_NAMES: [&[u8]; 1] = [b"discord_desktop_overlay::overlay::OverlayView"];
 static WINDOW_SIZE: AtomicUsize = AtomicUsize::new(0);
-type Backdrop = Option<(String, [f32; 4])>;
+type Backdrop = Option<(Arc<str>, [f32; 4])>;
 static BACKDROP: Mutex<(u64, Backdrop)> = Mutex::new((0, None));
 // The surfaces let through to the image. They stack, so they go fully clear and one shade dims it.
 const BACKDROP_LAYERS: [&str; 3] = ["background-base-low", "background-base-lower", "background-base-lowest"];
@@ -1236,25 +1236,28 @@ fn add_backdrop(element: *mut [u64; 4], window: *const u8, app: *mut c_void) {
     if !gpui::is_ready() || window.is_null() || at == 0 || stock_overlay() {
         return;
     }
-    let mut cached = BACKDROP.lock().unwrap_or_else(|e| e.into_inner());
-    let revision = styles::theme_revision();
-    if cached.0 != revision {
-        let is_light = styles::host_light_mode();
-        let pal = styles::active_palette_for_mode(is_light);
-        let shade = pal.bg_primary_rgb.or(pal.bg_secondary_rgb).map_or(
-            if is_light {
-                [0.0, 0.0, 0.98, 1.0]
-            } else {
-                [0.667, 0.07, 0.11, 1.0]
-            },
-            |rgb| {
-                let (h, s, l, _) = rgba_u32_to_hsl(rgb_f32_to_rgba_u32(rgb, 255));
-                [h / 360.0, s, l, 1.0]
-            },
-        );
-        *cached = (revision, pal.background_image.map(|url| (url, shade)));
-    }
-    let Some((url, shade)) = cached.1.as_ref() else {
+    let backdrop = {
+        let mut cached = BACKDROP.lock().unwrap_or_else(|e| e.into_inner());
+        let revision = styles::theme_revision();
+        if cached.0 != revision {
+            let is_light = styles::host_light_mode();
+            let pal = styles::active_palette_for_mode(is_light);
+            let shade = pal.bg_primary_rgb.or(pal.bg_secondary_rgb).map_or(
+                if is_light {
+                    [0.0, 0.0, 0.98, 1.0]
+                } else {
+                    [0.667, 0.07, 0.11, 1.0]
+                },
+                |rgb| {
+                    let (h, s, l, _) = rgba_u32_to_hsl(rgb_f32_to_rgba_u32(rgb, 255));
+                    [h / 360.0, s, l, 1.0]
+                },
+            );
+            *cached = (revision, pal.background_image.map(|url| (Arc::from(url), shade)));
+        }
+        cached.1.clone()
+    };
+    let Some((url, shade)) = backdrop else {
         return;
     };
     // SAFETY: the window is live on this thread and holds its width and height at the located offset.
@@ -1264,7 +1267,7 @@ fn add_backdrop(element: *mut [u64; 4], window: *const u8, app: *mut c_void) {
         // A full length in both directions.
         let full = [(u64::from(1.0f32.to_bits()) << 32) | 2; 2];
         let picture = g.style(
-            g.cover_image(url, width / gpui::zoom(), height / gpui::zoom()),
+            g.cover_image(&url, width / gpui::zoom(), height / gpui::zoom()),
             |style| {
                 style.put(style.layout.position, 1u8);
                 style.px::<1>(style.layout.inset, 0.0);
@@ -1281,7 +1284,7 @@ fn add_backdrop(element: *mut [u64; 4], window: *const u8, app: *mut c_void) {
         // Opaque underneath, so nothing shows white while the image loads.
         let layers = g.style(g.stack(0.0), |style| {
             style.put(style.layout.size, full);
-            style.background(*shade);
+            style.background(shade);
         });
         let layers = g.child(g.child(layers, picture), dim);
         // SAFETY: `element` is the initialized AnyElement the root view just returned, moved into

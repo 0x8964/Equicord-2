@@ -118,4 +118,95 @@ mod tests {
             Pins::open(&image, "gate").address("access", access);
         }
     }
+
+    #[test]
+    #[ignore]
+    fn diagnose_access_gate() {
+        let Some((_memory, image)) = load("EQUICORD_TEST_PE") else {
+            return;
+        };
+        let functions = image.functions_in_file(b"access_gate.rs");
+        println!(
+            "access_gate.rs functions: {:?}",
+            functions
+                .iter()
+                .map(|&(s, e)| (s - image.base, e - image.base))
+                .collect::<Vec<_>>()
+        );
+        for (start, end) in &functions {
+            println!("  fn at {:#x} size {}", start - image.base, end - start);
+            let code = image.read(*start, (*end - *start).min(512)).unwrap_or_default();
+            use iced_x86::{Decoder, DecoderOptions};
+            let insns: Vec<_> = Decoder::with_ip(64, code, *start as u64, DecoderOptions::NONE)
+                .into_iter()
+                .take(40)
+                .collect();
+            for ins in &insns {
+                println!("    {:#x}: {:?}", ins.ip(), ins);
+            }
+        }
+        let refs = image.find(b"desktop_access_gate_blocked");
+        println!("desktop_access_gate_blocked refs: {}", refs.len());
+        let gate_strings = image.find(b"access_gate");
+        println!("access_gate refs: {}", gate_strings.len());
+        let body = image.find(b"This account does not have access to Phoenix");
+        println!("blocked body refs: {}", body.len());
+        for at in &body {
+            let leas = image.lea_refs(*at);
+            println!(
+                "  lea refs at {:#x}: {:?}",
+                at - image.base,
+                leas.iter().map(|&l| l - image.base).collect::<Vec<_>>()
+            );
+            for lea in &leas {
+                if let Some((s, e)) = image.function_bounds(*lea) {
+                    println!("    function {:#x}..{:#x}", s - image.base, e - image.base);
+                    let code = image.read(s, (e - s).min(256)).unwrap_or_default();
+                    use iced_x86::{Decoder, DecoderOptions};
+                    let insns: Vec<_> = Decoder::with_ip(64, code, s as u64, DecoderOptions::NONE)
+                        .into_iter()
+                        .take(25)
+                        .collect();
+                    for ins in &insns {
+                        println!("      {:#x}: {:?}", ins.ip(), ins);
+                    }
+                }
+            }
+        }
+        let key = image.find(b"DESKTOP_ACCESS_GATE_BODY");
+        println!("DESKTOP_ACCESS_GATE_BODY refs: {}", key.len());
+        for at in &key {
+            let leas = image.lea_refs(*at);
+            println!(
+                "  lea refs at {:#x}: {:?}",
+                at - image.base,
+                leas.iter().map(|&l| l - image.base).collect::<Vec<_>>()
+            );
+        }
+        // Dump calls from the blocked function
+        let blocked = 108951599usize;
+        let Some((s, e)) = image.function_bounds(blocked) else {
+            return;
+        };
+        println!("blocked fn {:#x}..{:#x}", s - image.base, e - image.base);
+        let calls = image.calls_in(s, e);
+        println!("calls: {}", calls.len());
+        for (site, target) in &calls {
+            println!(
+                "  call site {:#x} -> target {:#x} (rva {:#x})",
+                site - image.base,
+                *target,
+                target - image.base
+            );
+            let code = image.read(*site, 24).unwrap_or_default();
+            use iced_x86::{Decoder, DecoderOptions};
+            let insns: Vec<_> = Decoder::with_ip(64, code, *site as u64, DecoderOptions::NONE)
+                .into_iter()
+                .take(3)
+                .collect();
+            for i in &insns {
+                println!("      next ins {:?}", i.code());
+            }
+        }
+    }
 }

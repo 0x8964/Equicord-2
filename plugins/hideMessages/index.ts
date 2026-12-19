@@ -11,14 +11,13 @@ const hiddenMessages = new Map<string, { channelId: string; original: Record<str
 const hiddenChannels = new Set<string>();
 let active = false;
 
-async function hideMessage(event: { channelId?: string; messageId?: string; }): Promise<string> {
+function hideMessage(event: { channelId?: string; messageId?: string; }): string {
     const { channelId, messageId } = event;
     if (!channelId || !messageId) return "Select a message first.";
     if (hiddenMessages.has(messageId)) return "This message is already hidden.";
-    const original = (await getContextMessage(event)) ?? { id: messageId, channel_id: channelId };
     if (!active) return "HideMessages is disabled.";
-    if (hiddenMessages.has(messageId)) return "This message is already hidden.";
-    hiddenMessages.set(messageId, { channelId, original });
+    const hidden = { channelId, original: { id: messageId, channel_id: channelId } };
+    hiddenMessages.set(messageId, hidden);
     updateMessage(channelId, messageId, {
         __equicordHidden: true,
         content: "[Hidden Message]",
@@ -28,13 +27,16 @@ async function hideMessage(event: { channelId?: string; messageId?: string; }): 
         sticker_items: [],
         message_snapshots: [],
     });
+    void getContextMessage(event).then(original => {
+        if (!original || !active || hiddenMessages.get(messageId) !== hidden) return;
+        hidden.original = { ...original, ...hidden.original };
+    });
     return "Temporarily hid message until restart.";
 }
 
 function handleHideClick(event: Equicord.UiClickEvent) {
-    void hideMessage(event).then(result => {
-        if (active) showToast?.(result, "info");
-    });
+    const result = hideMessage(event);
+    if (active) showToast?.(result, "info");
 }
 
 function toggleDmChannel(channelId: string): boolean {

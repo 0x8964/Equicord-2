@@ -119,6 +119,8 @@ fn on_style_setting_change(key: &str) {
 fn themes_changed() {
     bump_theme_revision();
     crate::patches::font_loader::theme_changed();
+    crate::plugin_api::surface_classes::redraw();
+    crate::components::gpui::redraw_workspace();
     crate::bridge::dispatch_event("equicord:themes-change", Value::Null);
 }
 
@@ -194,7 +196,7 @@ pub fn set_quick_css(css: &str) -> Result<(), String> {
     let tmp = path.with_extension("css.tmp");
     fs::write(&tmp, css).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    bump_theme_revision();
+    themes_changed();
     Ok(())
 }
 
@@ -262,7 +264,7 @@ pub fn write_theme(name: &str, css: &str) -> Result<(), String> {
     let tmp = path.with_extension("css.tmp");
     fs::write(&tmp, css).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    bump_theme_revision();
+    themes_changed();
     Ok(())
 }
 
@@ -271,7 +273,7 @@ pub fn delete_theme(name: &str) -> Result<(), String> {
     fs::remove_file(themes_dir_path().join(&file)).map_err(|e| e.to_string())?;
     set_theme_enabled(&file, false);
     set_activation_mode(&file, "always");
-    bump_theme_revision();
+    themes_changed();
     Ok(())
 }
 
@@ -493,7 +495,7 @@ pub fn add_theme_link(raw: &str) -> Result<String, String> {
         if ONLINE_SYNC_RUNNING.load(Ordering::Acquire) {
             ONLINE_SYNC_PENDING.store(true, Ordering::SeqCst);
         }
-        bump_theme_revision();
+        themes_changed();
     }
     Ok(url.to_owned())
 }
@@ -510,7 +512,7 @@ pub fn remove_theme_link(url: &str) {
     if let Ok(mut cache) = ONLINE_CACHE.write() {
         cache.remove(link_url(url));
     }
-    bump_theme_revision();
+    themes_changed();
 }
 
 pub fn cached_online_theme(link: &str) -> Option<String> {
@@ -1320,8 +1322,7 @@ pub fn start_watcher() {
 
 // Phoenix reads the theme again only when a view renders.
 fn plugin_styles_changed() {
-    bump_theme_revision();
-    crate::plugin_api::surface_classes::redraw();
+    themes_changed();
 }
 
 pub fn register_style(owner: &str, id: &str, css: &str) -> Result<(), String> {
