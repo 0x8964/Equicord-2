@@ -184,12 +184,19 @@ impl PhoenixMirror {
     /// Barrier: waits until all queued `Task::After` and `Task::Settled` callbacks on the
     /// worker thread have been processed.
     fn sync(&self) {
-        // Sending a synchronous `Before` through the same FIFO channel guarantees every prior
-        // `After` and `Settled` task queued before this call has finished.
-        let _ = ask("EQUICORD_MIRROR_SYNC", "{}");
+        // Before events use a priority queue and can overtake these regular worker tasks.
+        self.wait_for_worker();
         // Yield briefly for any async REST callbacks spawned by those handlers, then sync again.
         std::thread::sleep(Duration::from_millis(20));
-        let _ = ask("EQUICORD_MIRROR_SYNC", "{}");
+        self.wait_for_worker();
+    }
+
+    fn wait_for_worker(&self) {
+        let (reply, answer) = sync_channel(1);
+        assert!(send(Task::Barrier(reply)), "mirror worker is not running");
+        answer
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mirror worker did not drain queued tasks");
     }
 
     /// Mirrors `patches/gateway.rs::detour`: wraps `event` + `data` in a wire-level Discord

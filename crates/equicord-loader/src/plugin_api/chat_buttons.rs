@@ -23,12 +23,17 @@ fn reset_actions() {
     gpui::surface_hooks::reset_composer_actions();
 }
 
+pub(crate) fn invalidate() {
+    let view = ACTIONS_VIEW.load(Ordering::Relaxed);
+    if view != 0 && crate::plugin_api::notifications::run_on_app(move |app| Gpui::notify_view(app, view)) {
+        return;
+    }
+    gpui::redraw_workspace();
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn composer_state_changed() {
-    let view = ACTIONS_VIEW.load(Ordering::Relaxed);
-    if view != 0 {
-        crate::plugin_api::notifications::run_on_app(move |app| Gpui::notify_view(app, view));
-    }
+    invalidate();
 }
 
 pub const MENU_OWNER: &str = "ChatInputButtonAPI";
@@ -128,6 +133,7 @@ fn add_buttons(g: &Gpui, mut strip: Div, entries: &[ExtensionEntry]) -> Div {
                     style.put(style.layout.opacity + 4, 0.5f32);
                 });
                 strip = g.child(strip, g.child(area, glyph));
+                extensions::record_component_rendered();
                 continue;
             }
             let size = 32.0;
@@ -157,6 +163,7 @@ fn add_buttons(g: &Gpui, mut strip: Div, entries: &[ExtensionEntry]) -> Div {
             let variant = Gpui::slot_button_variant(&entry.meta);
             if disabled {
                 strip = g.button_for_with(strip, arg, label, variant, 0, true, on_chat_button_click);
+                extensions::record_component_rendered();
                 continue;
             }
             g.button_for_icon(g.div(), arg, label, variant, 0, icon, on_chat_button_click)
@@ -172,6 +179,7 @@ fn add_buttons(g: &Gpui, mut strip: Div, entries: &[ExtensionEntry]) -> Div {
             btn
         };
         strip = g.child(strip, btn);
+        extensions::record_component_rendered();
     }
     strip
 }

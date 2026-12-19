@@ -374,6 +374,13 @@ fn hook_target(image: &Image, site: Site) -> Result<usize, HookRefusal> {
     Ok(target)
 }
 
+fn inline_account_fallback(site: Site, inline: Option<Inline>) -> Option<Inline> {
+    match site {
+        Site::Controls(_) => inline,
+        Site::LastChild(..) => None,
+    }
+}
+
 // Builds that stack the user area as leyline cards in a "user-panels-host" Div get the row as that Div's last child.
 fn locate(image: &Image) -> Result<Site, String> {
     let hosts = image.find(HOST);
@@ -2055,7 +2062,9 @@ pub fn install(image: &Image) -> String {
         Ok(site) => site,
         Err(err) => return format!("user_area: {err}"),
     };
-    let inline = match install_inline(image) {
+    let inline_result = install_inline(image);
+    let inline = inline_result.as_ref().ok().copied();
+    let inline_status = match inline_result {
         Ok(inline) => {
             let danger = match locate_colors(image, inline.control) {
                 Ok(offsets) => {
@@ -2074,18 +2083,6 @@ pub fn install(image: &Image) -> String {
         }
         Err(err) => format!(", {err}"),
     };
-    let target = match hook_target(image, site) {
-        Ok(target) => target,
-        Err(HookRefusal::NoArm64Entry(err)) => return format!("user_area: {err}{inline}"),
-        Err(HookRefusal::Arguments(err)) => return format!("user_area: {err}"),
-    };
-    #[cfg(target_arch = "aarch64")]
-    let detour = eq_user_area_entry as *const () as usize;
-    #[cfg(target_arch = "x86_64")]
-    let detour = match site {
-        Site::Controls(_) => controls_detour as *const () as usize,
-        Site::LastChild(..) => host_detour as *const () as usize,
-    };
     if matches!(site, Site::LastChild(..))
         && let Err(error) = gpui::surface_layers::prepare_user_panel(image)
     {
@@ -2100,19 +2097,44 @@ pub fn install(image: &Image) -> String {
             )),
         }
     }
-    // SAFETY: `target` is either Phoenix's account panel Mute+Deafen controls pair builder (sret
-    // `(AnyElement, AnyElement)`) or the function that adds the user panels host's last child (sret `Div`).
-    // The arm64 entry forwards `x0..x6` and `x8`, the x86-64 detours forward every argument the target reads.
-    let hook = match unsafe { Hook::install(target, detour, &USER_AREA_TRAMP) } {
-        Ok(h) => h,
-        Err(err) => return format!("user_area: hook install failed at {target:#x}: {err}"),
+    let main_status = if let Some(inline) = inline_account_fallback(site, inline) {
+        let pair_builder = match hook_target(image, site) {
+            Ok(_) => "pair builder omitted because the verified account-row hook handles button insertion".to_owned(),
+            Err(HookRefusal::Arguments(error) | HookRefusal::NoArm64Entry(error)) => {
+                format!("pair builder left unhooked: {error}")
+            }
+        };
+        format!(
+            "account-row insertion at {:#x}; {pair_builder}",
+            inline.child - image.base
+        )
+    } else {
+        let target = match hook_target(image, site) {
+            Ok(target) => target,
+            Err(HookRefusal::NoArm64Entry(err)) => return format!("user_area: {err}{inline_status}"),
+            Err(HookRefusal::Arguments(err)) => return format!("user_area: {err}{inline_status}"),
+        };
+        #[cfg(target_arch = "aarch64")]
+        let detour = eq_user_area_entry as *const () as usize;
+        #[cfg(target_arch = "x86_64")]
+        let detour = match site {
+            Site::Controls(_) => controls_detour as *const () as usize,
+            Site::LastChild(..) => host_detour as *const () as usize,
+        };
+        // SAFETY: the target has a validated argument count and is either the account controls pair builder
+        // or the function that adds the user panels host's last child.
+        let hook = match unsafe { Hook::install(target, detour, &USER_AREA_TRAMP) } {
+            Ok(hook) => hook,
+            Err(err) => return format!("user_area: hook install failed at {target:#x}: {err}{inline_status}"),
+        };
+        std::mem::forget(hook);
+        let what = match site {
+            Site::Controls(_) => "account panel controls",
+            Site::LastChild(..) => "user panels host",
+        };
+        format!("hooked {what} at {:#x}", target - image.base)
     };
-    std::mem::forget(hook);
     ensure_spotify_poller();
-    let what = match site {
-        Site::Controls(_) => "account panel controls",
-        Site::LastChild(..) => "user panels host",
-    };
     #[cfg(target_arch = "aarch64")]
     let render = "";
     #[cfg(target_arch = "x86_64")]
@@ -2149,7 +2171,7 @@ pub fn install(image: &Image) -> String {
         },
         Err(err) => format!(", {err}"),
     };
-    format!("user_area: hooked {what} at {:#x}{render}{inline}", target - image.base)
+    format!("user_area: {main_status}{render}{inline_status}")
 }
 
 #[cfg(test)]
@@ -2171,6 +2193,19 @@ mod tests {
     }
 
     #[test]
+    fn a_verified_inline_account_row_is_the_controls_pair_fallback() {
+        let inline = Inline {
+            control: 1,
+            child: 2,
+            make_mut: 3,
+            push: 4,
+        };
+        assert_eq!(inline_account_fallback(Site::Controls(5), Some(inline)), Some(inline));
+        assert_eq!(inline_account_fallback(Site::Controls(5), None), None);
+        assert_eq!(inline_account_fallback(Site::LastChild(5, 6), Some(inline)), None);
+    }
+
+    #[test]
     fn time_labels_round_down_to_the_second_and_stop_at_the_ceiling() {
         assert_eq!(mm_ss_label(0), "00:00");
         assert_eq!(mm_ss_label(4_999_400), "83:19");
@@ -2189,6 +2224,20 @@ mod tests {
             match locate(&image).unwrap_or_else(|err| panic!("{variable}: {err}")) {
                 Site::Controls(target) => {
                     pins.address("controls", target);
+                    let inline = locate_inline(&image).unwrap_or_else(|err| panic!("{variable}: {err}"));
+                    pins.address("account_control", inline.control);
+                    pins.address("account_child", inline.child);
+                    pins.address("account_make_mut", inline.make_mut);
+                    pins.address("account_push", inline.push);
+                    let [danger, hover, normal] =
+                        locate_colors(&image, inline.control).unwrap_or_else(|err| panic!("{variable}: {err}"));
+                    pins.pin("danger_color_offset", Offset(danger));
+                    pins.pin("hover_color_offset", Offset(hover));
+                    pins.pin("normal_color_offset", Offset(normal));
+                    let (settings, tooltip) =
+                        locate_tooltips(&image, inline).unwrap_or_else(|err| panic!("{variable}: {err}"));
+                    pins.address("settings_button", settings);
+                    pins.address("tooltip", tooltip);
                     let panels = locate_panels(&image).ok().filter(|_| !image.arm64);
                     pins.pin("panels_child", panels.map(|(child, ..)| Address(child - image.base)));
                     pins.pin(
@@ -2230,6 +2279,37 @@ mod tests {
             };
             let (target, count) = match locate(&image).unwrap() {
                 Site::Controls(target) => {
+                    let inline = inline_targets(&image).unwrap_or_else(|error| panic!("{variable}: {error}"));
+                    assert_eq!(
+                        crate::utils::arguments::forwards(&image, inline.control, 4),
+                        Ok(()),
+                        "{variable}"
+                    );
+                    assert_eq!(
+                        crate::utils::arguments::forwards(&image, inline.child, 2),
+                        Ok(()),
+                        "{variable}"
+                    );
+                    let (settings, tooltip) =
+                        locate_tooltips(&image, inline).unwrap_or_else(|error| panic!("{variable}: {error}"));
+                    assert_eq!(
+                        crate::utils::arguments::forwards(&image, settings, 4),
+                        Ok(()),
+                        "{variable}"
+                    );
+                    assert_eq!(
+                        crate::utils::arguments::forwards(&image, tooltip, 5),
+                        Ok(()),
+                        "{variable}"
+                    );
+                    let pair_count = match crate::utils::arguments::forwards(&image, target, 8) {
+                        Ok(()) => 8,
+                        Err(crate::utils::arguments::Refusal::Fewer { .. }) => {
+                            assert!(inline_account_fallback(Site::Controls(target), Some(inline)).is_some());
+                            0
+                        }
+                        Err(refusal) => panic!("{variable}: {}", refusal.describe("account controls pair")),
+                    };
                     if let Ok((child, render, _)) = locate_panels(&image) {
                         assert_eq!(
                             crate::utils::arguments::forwards(&image, child, 3),
@@ -2238,7 +2318,7 @@ mod tests {
                         );
                         assert!(render_window(&image, render).is_ok(), "{variable}");
                     }
-                    (target, 8)
+                    (target, pair_count)
                 }
                 Site::LastChild(target, render) => {
                     assert!(render_window(&image, render).is_ok(), "{variable}");
@@ -2267,11 +2347,13 @@ mod tests {
                     (target, 3)
                 }
             };
-            assert_eq!(
-                crate::utils::arguments::forwards(&image, target, count),
-                Ok(()),
-                "{variable}"
-            );
+            if count > 0 {
+                assert_eq!(
+                    crate::utils::arguments::forwards(&image, target, count),
+                    Ok(()),
+                    "{variable}"
+                );
+            }
         }
     }
 }

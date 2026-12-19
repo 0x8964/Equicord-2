@@ -1286,6 +1286,11 @@ declare const equicord: {
             open(options: string | { title?: string; body?: string; message?: string; confirmText?: string; onConfirm?: (event: { id: number; owner: string; }) => void; }): boolean | { id: number; native: boolean; };
         };
         list(slot?: string, target?: string): Equicord.UiExtensionEntry[];
+        /** Slot registration counts plus enabled, started, failed, unsupported, and rendered diagnostics.
+         * `enabled` includes registered native and script plugins; `started` counts currently running script
+         * plugins. `failed`, `unsupported`, and `rendered` are process-lifetime counters. `rendered` counts
+         * declarative UiNode roots and composer buttons constructed or inserted into a GPUI element tree; it
+         * does not confirm that an element was visible or painted. */
         counts(): Record<string, number>;
         setHidden(slot: string, id: string, hidden: boolean, owner?: string): boolean;
     };

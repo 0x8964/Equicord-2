@@ -29,6 +29,10 @@ pub fn names() -> Vec<&'static str> {
         .unwrap_or_default()
 }
 
+pub fn available(name: &str) -> bool {
+    NATIVES.read().is_ok_and(|natives| natives.contains_key(name))
+}
+
 pub fn call(name: &str, args: &Value) -> Result<Value, String> {
     let native = NATIVES.read().ok().and_then(|natives| natives.get(name).copied());
     native.ok_or_else(|| format!("{name} is not available"))?(args)

@@ -55,6 +55,8 @@ pub enum Task {
     },
     // Carries nothing. The engine taking it shows the JS thread runs again.
     Alive,
+    #[cfg(test)]
+    Barrier(SyncSender<()>),
     RefreshSurface {
         owner: String,
         surface: String,
@@ -170,6 +172,43 @@ impl Source {
 static TASKS: Mutex<Option<Sender<Task>>> = Mutex::new(None);
 static HIGH_TASKS: Mutex<Option<Sender<Task>>> = Mutex::new(None);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+static RUNNING_PLUGINS: AtomicUsize = AtomicUsize::new(0);
+static FAILED_PLUGIN_ACTIONS: AtomicUsize = AtomicUsize::new(0);
+static UNSUPPORTED_PLUGIN_FEATURES: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn running_plugin_count() -> usize {
+    RUNNING_PLUGINS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn failed_plugin_action_count() -> usize {
+    FAILED_PLUGIN_ACTIONS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn unsupported_plugin_feature_count() -> usize {
+    UNSUPPORTED_PLUGIN_FEATURES.load(Ordering::Relaxed)
+}
+
+pub(crate) fn plugin_started() {
+    let _ = RUNNING_PLUGINS.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        Some(count.saturating_add(1))
+    });
+}
+
+pub(crate) fn plugin_stopped() {
+    let _ = RUNNING_PLUGINS.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1));
+}
+
+pub(crate) fn plugin_action_failed() {
+    let _ = FAILED_PLUGIN_ACTIONS.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        Some(count.saturating_add(1))
+    });
+}
+
+pub(crate) fn plugin_feature_unsupported() {
+    let _ = UNSUPPORTED_PLUGIN_FEATURES.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        Some(count.saturating_add(1))
+    });
+}
 
 fn send(task: Task) -> bool {
     let sender = TASKS.lock().ok().and_then(|tasks| tasks.clone());

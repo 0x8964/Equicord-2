@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
@@ -150,6 +150,7 @@ pub struct ExtensionEntry {
 
 static REGISTRY: RwLock<Vec<ExtensionEntry>> = RwLock::new(Vec::new());
 static ACTIVE_SLOTS: AtomicU32 = AtomicU32::new(0);
+static RENDERED_COMPONENTS: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 fn slot_bit(slot: &str) -> u32 {
@@ -198,6 +199,8 @@ fn paints_cached_view(slot: &str) -> bool {
 fn invalidate_painted_slot(slot: &str) {
     if slot == "chat_button" {
         crate::plugin_api::chat_buttons::sync_menu();
+        crate::plugin_api::chat_buttons::invalidate();
+        return;
     }
     if paints_cached_view(slot) {
         crate::components::gpui::redraw_workspace();
@@ -214,6 +217,7 @@ fn message_slot(slot: &str) -> bool {
 
 pub fn register(owner: &str, slot: &str, target: &str, id: &str, meta: Value) -> Result<(), String> {
     if !VALID_SLOTS.contains(&slot) {
+        crate::bridge::plugin_feature_unsupported();
         return Err(format!("unknown UI extension slot: {slot}"));
     }
     let accessory_factory =
@@ -636,7 +640,25 @@ pub fn counts() -> Value {
     for e in reg.iter() {
         *map.entry(e.slot.clone()).or_insert(0) += 1;
     }
+    drop(reg);
+    map.insert(
+        "enabled".to_owned(),
+        crate::plugins::all().iter().filter(|plugin| plugin.enabled()).count(),
+    );
+    map.insert("started".to_owned(), crate::bridge::running_plugin_count());
+    map.insert("failed".to_owned(), crate::bridge::failed_plugin_action_count());
+    map.insert(
+        "unsupported".to_owned(),
+        crate::bridge::unsupported_plugin_feature_count(),
+    );
+    map.insert("rendered".to_owned(), RENDERED_COMPONENTS.load(Ordering::Relaxed));
     json!(map)
+}
+
+pub(crate) fn record_component_rendered() {
+    let _ = RENDERED_COMPONENTS.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        Some(count.saturating_add(1))
+    });
 }
 
 #[cfg(test)]
@@ -710,6 +732,26 @@ mod tests {
             .collect();
         clear_owner(owner);
         assert_eq!(order, ["left", "first-zero", "second-zero", "right"]);
+    }
+
+    #[test]
+    fn diagnostics_include_runtime_and_component_counters() {
+        let _home = crate::api::settings_model::tests::Home::new("extension-diagnostics");
+        let unsupported = crate::bridge::unsupported_plugin_feature_count();
+        let rendered = RENDERED_COMPONENTS.load(Ordering::Relaxed);
+
+        assert!(register("ExtDiagnostics", "unknown", "", "unsupported", Value::Null).is_err());
+        record_component_rendered();
+
+        let counters = counts();
+        assert_eq!(
+            counters["enabled"],
+            json!(crate::plugins::all().iter().filter(|plugin| plugin.enabled()).count())
+        );
+        assert_eq!(counters["started"], json!(crate::bridge::running_plugin_count()));
+        assert_eq!(counters["failed"], json!(crate::bridge::failed_plugin_action_count()));
+        assert_eq!(counters["unsupported"], json!(unsupported + 1));
+        assert_eq!(counters["rendered"], json!(rendered + 1));
     }
 
     #[test]

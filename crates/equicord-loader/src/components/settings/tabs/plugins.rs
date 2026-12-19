@@ -1305,7 +1305,7 @@ fn render_extension_node_at(
         return g.div();
     }
     let kind = node["type"].as_str().unwrap_or_default();
-    match kind {
+    let rendered = match kind {
         "stack" => {
             let gap = node["gap"].as_f64().unwrap_or(6.0) as f32;
             let mut stack = g.stack(gap);
@@ -1431,7 +1431,17 @@ fn render_extension_node_at(
             }
         }
         _ => g.div(),
+    };
+    if depth == 0
+        && matches!(
+            kind,
+            "stack" | "row" | "card" | "divider" | "icon" | "heading" | "text" | "notice" | "switch" | "button"
+        )
+        && (kind != "icon" || g.valid_icon(node).is_some())
+    {
+        crate::plugin_api::extensions::record_component_rendered();
     }
+    rendered
 }
 
 fn node_token(plugin: &str, key: &str, action: &str, node: &Value) -> Result<&'static str, PoolFull> {

@@ -1252,6 +1252,9 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
         "callNative",
         Function::new(ctx.clone(), |name: String, args: String| {
             let args = serde_json::from_str(&args).unwrap_or_default();
+            if !plugins::natives::available(&name) {
+                super::plugin_feature_unsupported();
+            }
             match plugins::natives::call(&name, &args) {
                 Ok(value) => json!({ "value": value }),
                 Err(error) => json!({ "error": error }),
@@ -1264,6 +1267,11 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        for loaded in &self.loaded {
+            if loaded.running {
+                super::plugin_stopped();
+            }
+        }
         for (id, _) in self.shared.subscriptions.borrow().values() {
             gateway::remove(*id);
         }
@@ -1351,6 +1359,7 @@ impl Engine {
             let name = self.loaded[index].plugin.name;
             self.loaded[index].running = false;
             self.shared.running.borrow_mut().remove(name);
+            super::plugin_stopped();
             self.release(name);
         }
         for loaded in &mut self.loaded {
@@ -1377,6 +1386,7 @@ impl Engine {
     pub fn load(&mut self, source: Source) {
         let name = source.name.clone();
         if let Err(err) = self.try_load(source, None, None) {
+            super::plugin_action_failed();
             self.release(&name);
             plugins::unregister(&name);
             log(&format!("{name}: failed to load: {err}"));
@@ -1395,6 +1405,7 @@ impl Engine {
     ) {
         let name = source.name.clone();
         if let Err(err) = self.try_load(source, Some(meta_cache), Some(cache_dirty)) {
+            super::plugin_action_failed();
             self.release(&name);
             plugins::unregister(&name);
             log(&format!("{name}: failed to load: {err}"));
@@ -1665,6 +1676,7 @@ impl Engine {
         match result {
             Ok(value) => Some(value),
             Err(err) => {
+                super::plugin_action_failed();
                 if !stopped {
                     log(&format!("{}: {err}", self.loaded[index].plugin.name));
                 }
@@ -1706,6 +1718,9 @@ impl Engine {
     }
 
     fn stop(&mut self, index: usize) {
+        if self.loaded[index].running {
+            super::plugin_stopped();
+        }
         self.loaded[index].running = false;
         self.shared.running.borrow_mut().remove(self.loaded[index].plugin.name);
         if self.loaded[index].live.is_some() {
@@ -1737,6 +1752,7 @@ impl Engine {
             .running
             .borrow_mut()
             .insert(self.loaded[index].plugin.name.to_owned());
+        super::plugin_started();
         #[cfg(windows)]
         {
             let loaded = &self.loaded[index];
@@ -1910,6 +1926,10 @@ impl Engine {
                 }
             }
             Task::Alive => {}
+            #[cfg(test)]
+            Task::Barrier(reply) => {
+                let _ = reply.try_send(());
+            }
             #[cfg(any(
                 all(any(windows, target_os = "linux"), target_arch = "x86_64"),
                 all(target_os = "macos", target_arch = "aarch64")

@@ -281,6 +281,26 @@ fn a_source_follows_its_header_and_stored_switch() {
 }
 
 #[test]
+fn plugin_counters_follow_start_stop_and_failed_actions() {
+    let mut rig = Rig::new();
+    let started = super::running_plugin_count();
+    let failed = super::failed_plugin_action_count();
+
+    rig.load("TestRuntimeCounters", "equicord.definePlugin({ start() {} })");
+    assert_eq!(super::running_plugin_count(), started + 1);
+    rig.disable("TestRuntimeCounters");
+    assert_eq!(super::running_plugin_count(), started);
+
+    rig.load(
+        "TestFailedCounter",
+        "equicord.definePlugin({ start() { throw new Error('start failed'); } })",
+    );
+    assert_eq!(super::failed_plugin_action_count(), failed + 1);
+    assert_eq!(super::running_plugin_count(), started);
+    rig.disable("TestFailedCounter");
+}
+
+#[test]
 fn before_handlers_chain_across_plugins_and_stop_when_disabled() {
     let mut rig = Rig::new();
     rig.load(
