@@ -390,7 +390,18 @@ fn locate(image: &Image) -> Result<Site, String> {
     let (render, end) = image
         .function_bounds(site)
         .ok_or_else(|| format!("no function around the user-panels-host reference at {site:#x}"))?;
-    gpui::surface_layers::user_panel_child(image, site, end).map(|target| Site::LastChild(target, render))
+    match gpui::surface_layers::user_panel_child(image, site, end) {
+        Ok(target) => Ok(Site::LastChild(target, render)),
+        Err(error) if account_row_is_shared(&error) => {
+            locate_user_area_controls(image).map(|(_, pair)| Site::Controls(pair))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn account_row_is_shared(error: &str) -> bool {
+    error == "account row builder is shared outside user-panels-host"
+        || error == "account row builder is reused within user-panels-host"
 }
 
 // Without the host Div the overlays go on UserPanels' own element, which its render finishes with the last
@@ -1615,8 +1626,18 @@ fn user_area_button(g: &Gpui, entry: &crate::plugin_api::extensions::ExtensionEn
     crate::plugin_api::button_menu::attach(g, btn, entry, crate::plugin_api::button_menu::Placement::Above(32.0))
 }
 
+fn shared_account_child(image: &Image, child: usize) -> bool {
+    if crate::components::gpui::locate::BASICS
+        .get()
+        .is_some_and(|basics| child == basics.div_child)
+    {
+        return true;
+    }
+    matches!(image.call_refs_within(child, 8), crate::utils::image::Bounded::Over)
+}
+
 extern "C" fn eq_user_area_post(out: *mut [[u64; 4]; 2]) {
-    if out.is_null() || !gpui::is_ready() {
+    if out.is_null() || !gpui::is_ready() || INLINE.get().is_some() {
         return;
     }
     // SAFETY: `out` holds the initialized `(AnyElement, AnyElement)` pair (Mute, Deafen) written by original.
@@ -1869,6 +1890,9 @@ fn inline_targets(image: &Image) -> Result<Inline, String> {
 
 fn install_inline(image: &Image) -> Result<Inline, String> {
     let inline = inline_targets(image)?;
+    if shared_account_child(image, inline.child) {
+        return Err("account row child is shared, so plugin buttons stay on the mute control".to_owned());
+    }
     let hooks = [
         (inline.control, control_detour as *const () as usize, &CONTROL_TRAMP),
         (inline.child, child_detour as *const () as usize, &CHILD_TRAMP),
@@ -2031,27 +2055,24 @@ pub fn install(image: &Image) -> String {
         Ok(site) => site,
         Err(err) => return format!("user_area: {err}"),
     };
-    let inline = match site {
-        Site::Controls(_) => String::new(),
-        Site::LastChild(..) => match install_inline(image) {
-            Ok(inline) => {
-                let danger = match locate_colors(image, inline.control) {
-                    Ok(offsets) => {
-                        let _ = COLOR_OFFSETS.set(offsets);
-                        format!(", colors at theme {offsets:#x?}")
-                    }
-                    Err(err) => format!(", {err}"),
-                };
-                let tooltips = install_tooltips(image, inline)
-                    .err()
-                    .map_or_else(String::new, |err| format!(", {err}"));
-                format!(
-                    ", plugin buttons in the account row at {:#x}{danger}{tooltips}",
-                    inline.child - image.base
-                )
-            }
-            Err(err) => format!(", {err}"),
-        },
+    let inline = match install_inline(image) {
+        Ok(inline) => {
+            let danger = match locate_colors(image, inline.control) {
+                Ok(offsets) => {
+                    let _ = COLOR_OFFSETS.set(offsets);
+                    format!(", colors at theme {offsets:#x?}")
+                }
+                Err(err) => format!(", {err}"),
+            };
+            let tooltips = install_tooltips(image, inline)
+                .err()
+                .map_or_else(String::new, |err| format!(", {err}"));
+            format!(
+                ", plugin buttons in the account row at {:#x}{danger}{tooltips}",
+                inline.child - image.base
+            )
+        }
+        Err(err) => format!(", {err}"),
     };
     let target = match hook_target(image, site) {
         Ok(target) => target,
@@ -2135,6 +2156,19 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use super::*;
     use crate::utils::pins::{Address, Count, Index, Offset, Pins};
+
+    #[test]
+    fn a_shared_account_row_falls_back_instead_of_hooking_div_child() {
+        assert!(account_row_is_shared(
+            "account row builder is shared outside user-panels-host"
+        ));
+        assert!(account_row_is_shared(
+            "account row builder is reused within user-panels-host"
+        ));
+        assert!(!account_row_is_shared(
+            "user-panels-host account row builder reads the stack"
+        ));
+    }
 
     #[test]
     fn time_labels_round_down_to_the_second_and_stop_at_the_ceiling() {

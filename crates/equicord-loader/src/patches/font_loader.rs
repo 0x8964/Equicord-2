@@ -41,6 +41,17 @@ static FONT_ALLOC: AtomicUsize = AtomicUsize::new(0);
 static FONT_PENDING: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static FONT_PENDING_READY: AtomicBool = AtomicBool::new(false);
 static TEXT_SYSTEM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static APPLIED_UI: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
+static APPLIED_CODE: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
+static THEME_FONT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SETTINGS_LISTENER: AtomicBool = AtomicBool::new(false);
+static CAPTURE_ARGUMENT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static CAPTURE_FIELD: AtomicUsize = AtomicUsize::new(usize::MAX);
+static CAPTURE_ADJUST: AtomicUsize = AtomicUsize::new(usize::MAX);
+static CAPTURE_TRAMP: AtomicUsize = AtomicUsize::new(0);
+
+/// Classic Safari. Google Fonts CSS2 serves `.ttf` to this agent and `woff2` to current browsers.
+const CLASSIC_FONT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10_6_8; en-us) AppleWebKit/533.21.1";
 
 type NativeFontList = Vec<Cow<'static, [u8]>>;
 
@@ -220,6 +231,7 @@ pub fn locate_font_loader(image: &Image) -> Result<usize, String> {
 pub struct FontRegistration {
     pub add_fonts: usize,
     pub alloc: usize,
+    pub wrapper: usize,
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -287,7 +299,11 @@ pub fn locate_font_registration(image: &Image) -> Result<FontRegistration, Strin
     if !sets(NATIVE_FONT_ENTRY_SIZE as u64, args[0]) || !sets(NATIVE_FONT_ENTRY_ALIGN as u64, args[1]) {
         return Err(format!("font list allocation at {:#x} changed", code[alloc_at].ip()));
     }
-    Ok(FontRegistration { add_fonts, alloc })
+    Ok(FontRegistration {
+        add_fonts,
+        alloc,
+        wrapper: register,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -374,6 +390,113 @@ fn read_font_file(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+fn google_font_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let Some((host, path)) = rest.split_once('/') else {
+        return false;
+    };
+    matches!(host, "fonts.googleapis.com" | "fonts.gstatic.com")
+        && !path.is_empty()
+        && path.bytes().all(|byte| {
+            matches!(
+                byte,
+                b'A'..=b'Z'
+                    | b'a'..=b'z'
+                    | b'0'..=b'9'
+                    | b'-'
+                    | b'_'
+                    | b'.'
+                    | b'/'
+                    | b'%'
+                    | b'+'
+                    | b'?'
+                    | b'='
+                    | b'&'
+                    | b':'
+                    | b','
+            )
+        })
+}
+
+fn google_face_urls(css: &str) -> Vec<&str> {
+    css.split("url(")
+        .skip(1)
+        .filter_map(|part| {
+            let end = part.find(')')?;
+            let url = part[..end].trim().trim_matches(|c| c == '\'' || c == '"');
+            (google_font_url(url)
+                && url.starts_with("https://fonts.gstatic.com/")
+                && (url.ends_with(".ttf") || url.ends_with(".otf")))
+            .then_some(url)
+        })
+        .collect()
+}
+
+fn font_stylesheet(url: &str) -> Option<Vec<u8>> {
+    fetch_google_bytes(url, MAX_FONT_CSS_BYTES).or_else(|| crate::api::rest::download_https(url))
+}
+
+fn download_font_face(url: &str) -> Option<Vec<u8>> {
+    fetch_google_bytes(url, MAX_FONT_FILE_BYTES)
+        .or_else(|| crate::api::rest::download_https(url))
+        .filter(|bytes| bytes.len() <= MAX_FONT_FILE_BYTES && is_font_data(bytes))
+}
+
+fn fetch_google_bytes(url: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    if max_bytes == 0 || !google_font_url(url) {
+        return None;
+    }
+    let limit = max_bytes.to_string();
+    let mut command = google_font_command();
+    command.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--max-time",
+        "12",
+        "--max-filesize",
+        &limit,
+        "-A",
+        CLASSIC_FONT_USER_AGENT,
+        "--",
+        url,
+    ]);
+    let output = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    (output.status.success() && !output.stdout.is_empty() && output.stdout.len() <= max_bytes).then_some(output.stdout)
+}
+
+#[cfg(windows)]
+fn google_font_command() -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let curl = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("C:\\Windows"))
+        .join("System32")
+        .join("curl.exe");
+    let mut command = std::process::Command::new(curl);
+    command.creation_flags(0x08000000);
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn google_font_command() -> std::process::Command {
+    std::process::Command::new("/usr/bin/curl")
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn google_font_command() -> std::process::Command {
+    let mut command = std::process::Command::new("curl");
+    command.env_remove("LD_PRELOAD").env_remove("DYLD_INSERT_LIBRARIES");
+    command
+}
+
 fn ensure_google_font_registered(family: String) {
     {
         let mut guard = FONT_REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
@@ -417,34 +540,13 @@ fn ensure_google_font_registered(family: String) {
                         .collect();
                     let css_url =
                         format!("https://fonts.googleapis.com/css2?family={encoded}:wght@400;500;600;700&display=swap");
-                    #[cfg(target_os = "macos")]
-                    let css = {
-                        // Classic Safari UA instructs Google Fonts CSS2 to serve direct .ttf URLs.
-                        let Ok(out) = std::process::Command::new("/usr/bin/curl")
-                            .args([
-                                "-sL",
-                                "--max-time",
-                                "8",
-                                "-A",
-                                "Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10_6_8; en-us) AppleWebKit/533.21.1",
-                                &css_url,
-                            ])
-                            .output()
-                        else {
-                            return false;
-                        };
-                        if !out.status.success() {
-                            return false;
-                        }
-                        out.stdout
-                    };
-                    // Phoenix's HTTP client refuses requests until Discord is ready.
-                    #[cfg(not(target_os = "macos"))]
-                    let Some(css) = (0..20).find_map(|attempt| {
+                    // curl with a classic user agent. Discord's client has no User-Agent override, and a
+                    // current browser agent makes Google Fonts CSS2 return woff2, which this loader refuses.
+                    let Some(css) = (0..8).find_map(|attempt| {
                         if attempt > 0 {
-                            std::thread::sleep(std::time::Duration::from_secs(3));
+                            std::thread::sleep(std::time::Duration::from_secs(2));
                         }
-                        crate::api::rest::download_https(&css_url)
+                        font_stylesheet(&css_url)
                     }) else {
                         crate::log(&format!("FontLoader: no CSS response for {family}"));
                         return false;
@@ -456,38 +558,24 @@ fn ensure_google_font_registered(family: String) {
                         return false;
                     }
                     let css = String::from_utf8_lossy(&css);
-                    let mut idx = 0usize;
-                    for part in css.split("url(").skip(1) {
-                        let Some(end) = part.find(')') else { continue };
-                        let url = part[..end].trim().trim_matches(|c| c == '\'' || c == '"');
-                        if !url.starts_with("https://fonts.gstatic.com/")
-                            || (!url.ends_with(".ttf") && !url.ends_with(".otf"))
-                        {
-                            continue;
+                    let faces = google_face_urls(&css);
+                    if faces.is_empty() {
+                        if css.contains("woff2") {
+                            crate::log(&format!(
+                                "FontLoader: Google Fonts CSS for {family} has no .ttf or .otf URL; woff2 is not loaded"
+                            ));
                         }
+                        return false;
+                    }
+                    for (idx, url) in faces.into_iter().take(MOST_FONT_FILES).enumerate() {
                         let ext = if url.ends_with(".otf") { "otf" } else { "ttf" };
                         let dest = dir.join(format!("face-{idx}.{ext}"));
-                        idx += 1;
-                        #[cfg(target_os = "macos")]
-                        let bytes = std::process::Command::new("/usr/bin/curl")
-                            .args(["-sL", "--max-time", "10", url])
-                            .output()
-                            .ok()
-                            .filter(|out| out.status.success())
-                            .map(|out| out.stdout);
-                        #[cfg(not(target_os = "macos"))]
-                        let bytes = crate::api::rest::download_https(url);
-                        if let Some(bytes) =
-                            bytes.filter(|bytes| bytes.len() <= MAX_FONT_FILE_BYTES && is_font_data(bytes))
-                        {
+                        if let Some(bytes) = download_font_face(url) {
                             if std::fs::write(&dest, bytes).is_ok() {
                                 ttf_files.push(dest);
                             }
                         } else {
                             crate::log(&format!("FontLoader: rejected invalid or oversized font from {url}"));
-                        }
-                        if idx >= MOST_FONT_FILES {
-                            break;
                         }
                     }
                 }
@@ -589,6 +677,7 @@ fn sync_font_loader_state() {
             _ => slot.store(std::ptr::null_mut(), Ordering::Release),
         }
     }
+    refresh_theme_font_active();
     let (text_system, add_fonts) = (
         TEXT_SYSTEM.load(Ordering::Acquire),
         FONT_ADD_FONTS.load(Ordering::Acquire),
@@ -611,15 +700,37 @@ fn sync_font_loader_state() {
 }
 
 pub fn theme_changed() {
-    if INSTALLED.load(Ordering::Acquire) {
-        sync_font_loader_state();
+    if theme_fonts_disabled() {
+        FONT_LOADER_FAMILY.store(std::ptr::null_mut(), Ordering::Release);
+        FONT_LOADER_CODE_FAMILY.store(std::ptr::null_mut(), Ordering::Release);
+        refresh_theme_font_active();
+        return;
     }
+    sync_font_loader_state();
 }
 
 pub fn start() {
-    if INSTALLED.load(Ordering::Acquire) {
-        sync_font_loader_state();
+    ensure_font_settings_listener();
+    theme_changed();
+}
+
+fn ensure_font_settings_listener() {
+    if SETTINGS_LISTENER
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        settings_model::on_change(on_font_loader_setting_change);
     }
+}
+
+fn theme_fonts_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("EQUICORD_DISABLE_THEME_FONTS").as_deref() == Some(std::ffi::OsStr::new("1")))
+}
+
+#[cfg(test)]
+fn theme_font_sync_enabled(disable: Option<&std::ffi::OsStr>) -> bool {
+    disable != Some(std::ffi::OsStr::new("1"))
 }
 
 fn on_font_loader_setting_change(path: &str) {
@@ -663,21 +774,21 @@ fn requeue_fonts(fonts: Vec<Vec<u8>>) {
     }
 }
 
-fn install_pending_fonts(text_system: *const c_void) {
+fn install_pending_fonts(text_system: *const c_void) -> bool {
     let add_fonts = FONT_ADD_FONTS.load(Ordering::Acquire);
     let alloc = FONT_ALLOC.load(Ordering::Acquire);
-    if add_fonts == 0 || alloc == 0 || !FONT_PENDING_READY.swap(false, Ordering::AcqRel) {
-        return;
+    if text_system.is_null() || add_fonts == 0 || alloc == 0 || !FONT_PENDING_READY.swap(false, Ordering::AcqRel) {
+        return false;
     }
     let mut fonts = std::mem::take(&mut *FONT_PENDING.lock().unwrap_or_else(|e| e.into_inner()));
     fonts.retain(|bytes| !bytes.is_empty());
     if fonts.is_empty() {
-        return;
+        return false;
     }
     let Some(list_bytes) = fonts.len().checked_mul(std::mem::size_of::<Cow<'static, [u8]>>()) else {
         crate::log("FontLoader: font list size overflowed");
         requeue_fonts(fonts);
-        return;
+        return false;
     };
     // SAFETY: both functions were located in Phoenix's font registration path. The native allocator creates
     // every buffer, and the typed Vec/Cow values are transferred to TextSystem::add_fonts for destruction.
@@ -689,7 +800,7 @@ fn install_pending_fonts(text_system: *const c_void) {
         if list.is_null() {
             crate::log("FontLoader: Phoenix could not allocate the font list");
             requeue_fonts(fonts);
-            return;
+            return false;
         }
         let mut count = 0;
         let mut failed_at = None;
@@ -705,61 +816,201 @@ fn install_pending_fonts(text_system: *const c_void) {
             count += 1;
         }
         let mut owned = std::mem::ManuallyDrop::new(Vec::from_raw_parts(list, count, fonts.len()));
-        if !add_fonts(text_system, &mut *owned).is_null() {
+        let accepted = add_fonts(text_system, &mut *owned).is_null();
+        if !accepted {
             crate::log("FontLoader: TextSystem::add_fonts rejected downloaded fonts");
         }
         if let Some(index) = failed_at {
             crate::log("FontLoader: Phoenix could not allocate a font buffer; retrying the remaining fonts");
             requeue_fonts(fonts.into_iter().skip(index).collect());
         }
+        accepted
     }
 }
 
-extern "C-unwind" fn resolve_font_detour(text_system: *const c_void, font: *const [u8; 48]) -> usize {
-    let orig = RESOLVE_FONT_TRAMP.load(Ordering::Acquire);
-    // SAFETY: the located target and detour use the same two-pointer Win64 ABI and scalar return.
-    let f: extern "C-unwind" fn(*const c_void, *const [u8; 48]) -> usize = unsafe { std::mem::transmute(orig) };
-    let patched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        TEXT_SYSTEM.store(text_system.cast_mut(), Ordering::Release);
-        let overridden = !crate::components::theme_engine::stock_overlay()
-            && [&FONT_LOADER_FAMILY, &FONT_LOADER_CODE_FAMILY]
-                .iter()
-                .any(|slot| !slot.load(Ordering::Acquire).is_null());
-        if !overridden || font.is_null() {
-            return None;
-        }
-        // SAFETY: `font` is the reference argument supplied by the located GPUI function.
-        let bytes = unsafe { *font };
-        let family_bytes: [u8; 24] = bytes[0..24].try_into().ok()?;
-        let slot = read_gpui_shared_str(&family_bytes).and_then(|fam| {
-            if fam.eq_ignore_ascii_case("gg sans") {
-                Some(&FONT_LOADER_FAMILY)
-            } else if fam.eq_ignore_ascii_case("gg sans mono") || fam.eq_ignore_ascii_case("monospace") {
-                Some(&FONT_LOADER_CODE_FAMILY)
-            } else {
-                None
+struct FamilyPlan<'a> {
+    ui: Option<&'a str>,
+    code: Option<&'a str>,
+    last_ui: Option<&'a str>,
+    last_code: Option<&'a str>,
+}
+
+/// The next inline family for one computed style, or `None` when the bytes should stay.
+/// Stock monospace names stay put unless a code family is published.
+fn replacement<'a>(family: &str, plan: &FamilyPlan<'a>) -> Option<&'a str> {
+    if family.eq_ignore_ascii_case("gg sans") {
+        return plan.ui.filter(|next| !next.eq_ignore_ascii_case(family));
+    }
+    if ["gg sans mono", "gg mono", "monospace"]
+        .iter()
+        .any(|name| family.eq_ignore_ascii_case(name))
+    {
+        return plan.code.filter(|next| !next.eq_ignore_ascii_case(family));
+    }
+    if plan.ui.is_some_and(|ui| family == ui) || plan.code.is_some_and(|code| family == code) {
+        return None;
+    }
+    if plan.last_ui.is_some_and(|last| family == last) && plan.ui.is_none() {
+        return Some("gg sans");
+    }
+    if plan.last_code.is_some_and(|last| family == last) && plan.code.is_none() {
+        return Some("gg sans mono");
+    }
+    None
+}
+
+fn load_published(slot: &AtomicPtr<&'static str>) -> Option<&'static str> {
+    let cell = slot.load(Ordering::Acquire);
+    if cell.is_null() {
+        None
+    } else {
+        // SAFETY: the slot holds a leaked `&'static &'static str` published with Release, or null.
+        Some(unsafe { *cell })
+    }
+}
+
+fn current_plan() -> FamilyPlan<'static> {
+    FamilyPlan {
+        ui: load_published(&FONT_LOADER_FAMILY),
+        code: load_published(&FONT_LOADER_CODE_FAMILY),
+        last_ui: load_published(&APPLIED_UI),
+        last_code: load_published(&APPLIED_CODE),
+    }
+}
+
+fn refresh_theme_font_active() {
+    let active = [
+        &FONT_LOADER_FAMILY,
+        &FONT_LOADER_CODE_FAMILY,
+        &APPLIED_UI,
+        &APPLIED_CODE,
+    ]
+    .iter()
+    .any(|slot| !slot.load(Ordering::Acquire).is_null());
+    THEME_FONT_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Inline text, or a `&'static str`. `Arc<str>` (tag `0x19`) is left alone so its count is not leaked.
+fn readable_family(raw: &[u8; 24]) -> Option<&str> {
+    match raw[0] {
+        tag if tag < 0x18 => read_gpui_shared_str(raw),
+        0x18 => {
+            let ptr = usize::from_le_bytes(raw[8..16].try_into().ok()?);
+            let len = usize::from_le_bytes(raw[16..24].try_into().ok()?);
+            if ptr == 0 || len == 0 || len > 64 {
+                return None;
             }
-        });
-        let family = slot?.load(Ordering::Acquire);
-        if family.is_null() {
+            // SAFETY: tag `0x18` is GPUI's `&'static str`. The caller holds a live `SharedString`,
+            // and the length is capped before the slice is built.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+            std::str::from_utf8(bytes).ok()
+        }
+        _ => None,
+    }
+}
+
+fn remember_applied(next: &str, plan: &FamilyPlan<'_>) {
+    if plan.ui.is_some_and(|ui| next == ui) {
+        APPLIED_UI.store(FONT_LOADER_FAMILY.load(Ordering::Acquire), Ordering::Release);
+    } else if next == "gg sans" {
+        APPLIED_UI.store(std::ptr::null_mut(), Ordering::Release);
+    }
+    if plan.code.is_some_and(|code| next == code) {
+        APPLIED_CODE.store(FONT_LOADER_CODE_FAMILY.load(Ordering::Acquire), Ordering::Release);
+    } else if next == "gg sans mono" {
+        APPLIED_CODE.store(std::ptr::null_mut(), Ordering::Release);
+    }
+    refresh_theme_font_active();
+}
+
+/// Write the theme family into one computed `TextStyle` when that field is a 24-byte `SharedString`.
+pub(crate) fn apply_computed_font(style: *mut u8, offset: usize) {
+    if style.is_null() || !THEME_FONT_ACTIVE.load(Ordering::Acquire) || theme_fonts_disabled() {
+        return;
+    }
+    if crate::components::theme_engine::stock_overlay() {
+        return;
+    }
+    // SAFETY: `offset` is the computed-style destination located from the font-family copy,
+    // and `style` is the resolver's initialized output.
+    let raw = unsafe { style.add(offset).cast::<[u8; 24]>().read_unaligned() };
+    let Some(family) = readable_family(&raw) else {
+        return;
+    };
+    let plan = current_plan();
+    let Some(next) = replacement(family, &plan) else {
+        return;
+    };
+    let Some(inline) = gpui_inline_shared_str(next) else {
+        return;
+    };
+    if inline == raw {
+        return;
+    }
+    // SAFETY: same field as the read. Inline storage owns no allocation, so replacing a static
+    // name does not free it. Arc families never reach this write.
+    unsafe { style.add(offset).cast::<[u8; 24]>().write_unaligned(inline) };
+    remember_applied(next, &plan);
+}
+
+pub(crate) fn flush_pending_fonts() {
+    if !FONT_PENDING_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let text_system = TEXT_SYSTEM.load(Ordering::Acquire);
+    if install_pending_fonts(text_system) {
+        gpui::redraw_workspace();
+    }
+}
+
+struct FontRestore {
+    font: *mut u8,
+    saved: [u8; 24],
+}
+
+impl Drop for FontRestore {
+    fn drop(&mut self) {
+        if !self.font.is_null() {
+            // SAFETY: these 24 bytes were copied out of the same live font before the call.
+            unsafe { std::ptr::copy_nonoverlapping(self.saved.as_ptr(), self.font, 24) };
+        }
+    }
+}
+
+extern "C-unwind" fn resolve_font_detour(text_system: *const c_void, font: *mut u8) -> usize {
+    let orig = RESOLVE_FONT_TRAMP.load(Ordering::Acquire);
+    // SAFETY: the located target and this detour both take two pointers and return a usize.
+    // The family is patched in place and restored, including when the original unwinds.
+    let f: extern "C-unwind" fn(*const c_void, *mut u8) -> usize = unsafe { std::mem::transmute(orig) };
+    if !text_system.is_null() {
+        TEXT_SYSTEM.store(text_system.cast_mut(), Ordering::Release);
+    }
+    let restore = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if font.is_null()
+            || theme_fonts_disabled()
+            || crate::components::theme_engine::stock_overlay()
+            || !THEME_FONT_ACTIVE.load(Ordering::Acquire)
+        {
             return None;
         }
-        // SAFETY: a family slot points to an immutable leaked `&'static str` published with Release.
-        let target_family: &'static str = unsafe { *family };
-        let target_family = gpui_inline_shared_str(target_family)?;
-        let mut patched = bytes;
-        patched[0..24].copy_from_slice(&target_family);
-        Some(patched)
-    }));
-    let result = match patched {
-        Ok(Some(patched)) => f(text_system, &patched),
-        Ok(None) => f(text_system, font),
-        Err(_) => {
-            crate::log("FontLoader: detour work panicked; forwarding the original font");
-            f(text_system, font)
+        // SAFETY: `font` is the reference argument of the located resolver. Only its family word is touched.
+        let raw = unsafe { font.cast::<[u8; 24]>().read_unaligned() };
+        let family = readable_family(&raw)?;
+        let plan = current_plan();
+        let next = replacement(family, &plan)?;
+        let inline = gpui_inline_shared_str(next)?;
+        if inline == raw {
+            return None;
         }
-    };
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| install_pending_fonts(text_system))).is_err() {
+        unsafe { font.cast::<[u8; 24]>().write_unaligned(inline) };
+        remember_applied(next, &plan);
+        Some(FontRestore { font, saved: raw })
+    }))
+    .ok()
+    .flatten();
+    let result = f(text_system, font);
+    drop(restore);
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(flush_pending_fonts)).is_err() {
         crate::log("FontLoader: downloaded-font registration panicked after resolving the original font");
     }
     result
@@ -793,7 +1044,7 @@ pub fn install(image: &Image) -> String {
     } else {
         DEFAULT_DISABLED
     };
-    run_if_enabled(enabled, disabled_status, || {
+    let hook = run_if_enabled(enabled, disabled_status, || {
         if INSTALLED.load(Ordering::Acquire) {
             return "FontLoader: hook already installed".to_owned();
         }
@@ -805,8 +1056,301 @@ pub fn install(image: &Image) -> String {
         }
         let _attempt = InstallAttempt;
         install_enabled(image)
-    })
+    });
+    let theme = install_theme_fonts(image);
+    format!("{hook}; {theme}")
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextSystemSource {
+    Argument(usize),
+    Field {
+        offset: usize,
+    },
+    /// `mov self, [argument+offset]` then `add self, 16` before `add_fonts`.
+    Adjusted {
+        argument: usize,
+        offset: usize,
+    },
+}
+
+fn install_theme_fonts(image: &Image) -> String {
+    if theme_fonts_disabled() {
+        return "theme fonts disabled by EQUICORD_DISABLE_THEME_FONTS=1".to_owned();
+    }
+    if image.arm64 {
+        return "theme font registration is not available on ARM64".to_owned();
+    }
+    let found = match locate_font_registration(image) {
+        Ok(found) => found,
+        Err(error) => return format!("theme fonts: {error}"),
+    };
+    FONT_ADD_FONTS.store(found.add_fonts, Ordering::Release);
+    FONT_ALLOC.store(found.alloc, Ordering::Release);
+    match text_system_source(image, &found) {
+        Ok(source) => match install_font_capture(image, found.wrapper, source) {
+            Ok(()) => format!(
+                "theme fonts: TextSystem::add_fonts at {:#x}",
+                found.add_fonts - image.base
+            ),
+            Err(error) => format!(
+                "theme fonts: add_fonts at {:#x}; capture unavailable: {error}",
+                found.add_fonts - image.base
+            ),
+        },
+        Err(error) => format!(
+            "theme fonts: add_fonts at {:#x}; capture unavailable: {error}",
+            found.add_fonts - image.base
+        ),
+    }
+}
+
+fn text_system_source(image: &Image, found: &FontRegistration) -> Result<TextSystemSource, String> {
+    let abi = crate::utils::arguments::abi(image).map_err(|refusal| refusal.describe("theme fonts"))?;
+    let (self_reg, incoming): (Register, &[Register]) = match abi {
+        crate::utils::arguments::Abi::Win64 => (
+            Register::RCX,
+            &[Register::RCX, Register::RDX, Register::R8, Register::R9],
+        ),
+        crate::utils::arguments::Abi::SysV => (
+            Register::RDI,
+            &[
+                Register::RDI,
+                Register::RSI,
+                Register::RDX,
+                Register::RCX,
+                Register::R8,
+                Register::R9,
+            ],
+        ),
+        crate::utils::arguments::Abi::Arm64 => {
+            return Err("ARM64 font registration is not available".to_owned());
+        }
+    };
+    let (start, end) = image
+        .function_bounds(found.wrapper)
+        .ok_or("font registration wrapper has no bounds")?;
+    let bytes = image
+        .read(start, end - start)
+        .ok_or("font registration wrapper is unreadable")?;
+    let code: Vec<Instruction> = Decoder::with_ip(64, bytes, start as u64, DecoderOptions::NONE)
+        .into_iter()
+        .collect();
+    let calls: Vec<usize> = code
+        .iter()
+        .enumerate()
+        .filter_map(|(index, ins)| {
+            (ins.mnemonic() == Mnemonic::Call
+                && ins.op0_kind() == OpKind::NearBranch64
+                && ins.near_branch_target() as usize == found.add_fonts)
+                .then_some(index)
+        })
+        .collect();
+    if calls.is_empty() {
+        return Err("add_fonts call is outside the registration wrapper".to_owned());
+    }
+    let proven: Vec<TextSystemSource> = calls
+        .iter()
+        .copied()
+        .filter_map(|call| receiver_source(&code, call, self_reg, incoming, abi))
+        .collect();
+    if proven.len() == calls.len()
+        && let Some(source) = proven.first().copied()
+        && proven.iter().all(|next| *next == source)
+    {
+        return Ok(source);
+    }
+    Err("TextSystem receiver is not a unique argument or field".to_owned())
+}
+
+fn receiver_source(
+    code: &[Instruction],
+    call: usize,
+    self_reg: Register,
+    incoming: &[Register],
+    abi: Abi,
+) -> Option<TextSystemSource> {
+    let mut forwarded = Vec::new();
+    for (index, argument) in incoming.iter().enumerate() {
+        if register_forwards_argument(code, call, self_reg, *argument, abi, 0) {
+            forwarded.push(index);
+        }
+    }
+    if let [index] = forwarded[..] {
+        return Some(TextSystemSource::Argument(index));
+    }
+    let (write_at, write) = last_register_write(code, call, self_reg, abi)?;
+    if let Some(source) = field_source(code, write_at, write, self_reg, incoming, abi, 0) {
+        return Some(source);
+    }
+    if !adds_sixteen(write, self_reg) {
+        return None;
+    }
+    let (load_at, load) = last_register_write(code, write_at, self_reg, abi)?;
+    field_source(code, load_at, load, self_reg, incoming, abi, 0x10)
+}
+
+fn last_register_write(
+    code: &[Instruction],
+    before: usize,
+    register: Register,
+    abi: Abi,
+) -> Option<(usize, &Instruction)> {
+    code.iter()
+        .take(before)
+        .enumerate()
+        .rev()
+        .find(|(_, ins)| writes_register(ins, register, abi))
+}
+
+fn adds_sixteen(ins: &Instruction, register: Register) -> bool {
+    if ins.op0_register() != register {
+        return false;
+    }
+    if ins.mnemonic() == Mnemonic::Add
+        && matches!(
+            ins.op1_kind(),
+            OpKind::Immediate8
+                | OpKind::Immediate8to16
+                | OpKind::Immediate8to32
+                | OpKind::Immediate8to64
+                | OpKind::Immediate16
+                | OpKind::Immediate32
+                | OpKind::Immediate32to64
+                | OpKind::Immediate64
+        )
+    {
+        return ins.immediate64() == 0x10;
+    }
+    ins.mnemonic() == Mnemonic::Lea
+        && ins.memory_base() == register
+        && ins.memory_index() == Register::None
+        && ins.memory_displacement64() == 0x10
+}
+
+fn field_source(
+    code: &[Instruction],
+    write_at: usize,
+    write: &Instruction,
+    self_reg: Register,
+    incoming: &[Register],
+    abi: Abi,
+    adjust: usize,
+) -> Option<TextSystemSource> {
+    if write.mnemonic() != Mnemonic::Mov
+        || write.op0_register() != self_reg
+        || write.op1_kind() != OpKind::Memory
+        || write.memory_index() != Register::None
+    {
+        return None;
+    }
+    let offset = write.memory_displacement64() as usize;
+    if !offset.is_multiple_of(8) || offset >= 0x400 {
+        return None;
+    }
+    let base = write.memory_base();
+    let mut forwarded = Vec::new();
+    for (index, argument) in incoming.iter().enumerate() {
+        if register_forwards_argument(code, write_at, base, *argument, abi, 0) {
+            forwarded.push(index);
+        }
+    }
+    let [argument] = forwarded[..] else {
+        return None;
+    };
+    match adjust {
+        0 if argument == 0 => Some(TextSystemSource::Field { offset }),
+        0x10 => Some(TextSystemSource::Adjusted { argument, offset }),
+        _ => None,
+    }
+}
+
+fn install_font_capture(image: &Image, wrapper: usize, source: TextSystemSource) -> Result<(), String> {
+    if image.arm64 {
+        return Err("ARM64 capture is not installed".to_owned());
+    }
+    crate::utils::arguments::forwards(image, wrapper, 2)
+        .map_err(|refusal| refusal.describe("font registration wrapper"))?;
+    let (argument, field, adjust) = match source {
+        TextSystemSource::Argument(index) => (index, usize::MAX, 0),
+        TextSystemSource::Field { offset } => (0, offset, 0),
+        TextSystemSource::Adjusted { argument, offset } => (argument, offset, 0x10),
+    };
+    CAPTURE_ARGUMENT.store(argument, Ordering::Release);
+    CAPTURE_FIELD.store(field, Ordering::Release);
+    CAPTURE_ADJUST.store(adjust, Ordering::Release);
+    let detour = font_capture_detour as *const () as usize;
+    // SAFETY: `forwards` proved the wrapper uses only register arguments. The Win64 detour
+    // forwards four registers and the SysV detour forwards six, which is every register argument.
+    unsafe { Hook::install(wrapper, detour, &CAPTURE_TRAMP) }
+        .map(std::mem::forget)
+        .map_err(|error| format!("hook failed: {error}"))
+}
+
+fn captured_text_system(argument: usize) -> *const c_void {
+    if argument == 0 {
+        return std::ptr::null();
+    }
+    let field = CAPTURE_FIELD.load(Ordering::Relaxed);
+    let adjust = CAPTURE_ADJUST.load(Ordering::Relaxed);
+    text_system_pointer(argument as *const u8, field, adjust)
+}
+
+fn text_system_pointer(argument: *const u8, field: usize, adjust: usize) -> *const c_void {
+    if argument.is_null() || (adjust != 0 && adjust != 0x10) {
+        return std::ptr::null();
+    }
+    if field == usize::MAX {
+        return if adjust == 0 { argument.cast() } else { std::ptr::null() };
+    }
+    if field >= 0x400 || !field.is_multiple_of(8) {
+        return std::ptr::null();
+    }
+    // SAFETY: the registration wrapper loads this aligned pointer as the `add_fonts` receiver.
+    // When `adjust` is 16, the wrapper adds that header before the call, and this does the same.
+    let loaded = unsafe { argument.add(field).cast::<*const u8>().read_unaligned() };
+    if loaded.is_null() {
+        return std::ptr::null();
+    }
+    loaded.wrapping_add(adjust).cast()
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+extern "C-unwind" fn font_capture_detour(a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
+    let index = CAPTURE_ARGUMENT.load(Ordering::Relaxed);
+    let selected = [a0, a1, a2, a3].get(index).copied().unwrap_or(0);
+    let text_system = captured_text_system(selected);
+    let tramp = CAPTURE_TRAMP.load(Ordering::Acquire);
+    // SAFETY: the wrapper's register arguments are forwarded unchanged.
+    let original: extern "C-unwind" fn(usize, usize, usize, usize) -> usize = unsafe { std::mem::transmute(tramp) };
+    let result = original(a0, a1, a2, a3);
+    if !text_system.is_null() {
+        TEXT_SYSTEM.store(text_system.cast_mut(), Ordering::Release);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(flush_pending_fonts));
+    }
+    result
+}
+
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+extern "C-unwind" fn font_capture_detour(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> usize {
+    let index = CAPTURE_ARGUMENT.load(Ordering::Relaxed);
+    let selected = [a0, a1, a2, a3, a4, a5].get(index).copied().unwrap_or(0);
+    let text_system = captured_text_system(selected);
+    let tramp = CAPTURE_TRAMP.load(Ordering::Acquire);
+    // SAFETY: the wrapper's six SysV register arguments are forwarded unchanged.
+    let original: extern "C-unwind" fn(usize, usize, usize, usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(tramp) };
+    let result = original(a0, a1, a2, a3, a4, a5);
+    if !text_system.is_null() {
+        TEXT_SYSTEM.store(text_system.cast_mut(), Ordering::Release);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(flush_pending_fonts));
+    }
+    result
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C-unwind" fn font_capture_detour() {}
 
 #[cfg(target_arch = "aarch64")]
 fn install_enabled(image: &Image) -> String {
@@ -816,7 +1360,7 @@ fn install_enabled(image: &Image) -> String {
                 Ok(h) => {
                     std::mem::forget(h);
                     INSTALLED.store(true, Ordering::Release);
-                    settings_model::on_change(on_font_loader_setting_change);
+                    ensure_font_settings_listener();
                     format!(
                         "FontLoader: hooked TextSystem::resolve_font at {:#x}",
                         target - image.base
@@ -844,7 +1388,7 @@ fn install_enabled(image: &Image) -> String {
                     Ok(h) => {
                         std::mem::forget(h);
                         INSTALLED.store(true, Ordering::Release);
-                        settings_model::on_change(on_font_loader_setting_change);
+                        ensure_font_settings_listener();
                         let registration = registration.map_or_else(
                             |error| format!("only installed fonts work: {error}"),
                             |found| {
@@ -875,6 +1419,19 @@ fn install_enabled(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjusted_text_system_pointer_skips_the_sixteen_byte_header() {
+        let mut header = [0u8; 32];
+        let data = header.as_mut_ptr().wrapping_add(16);
+        let slot = [header.as_ptr() as usize];
+        let found = text_system_pointer(slot.as_ptr().cast(), 0, 0x10);
+        assert_eq!(found, data.cast());
+        assert!(text_system_pointer(slot.as_ptr().cast(), 0, 3).is_null());
+        assert!(text_system_pointer(std::ptr::null(), 0, 0x10).is_null());
+        let empty = [0usize];
+        assert!(text_system_pointer(empty.as_ptr().cast(), 0, 0x10).is_null());
+    }
 
     #[test]
     fn disabling_font_loader_does_not_run_hook_installation() {
@@ -936,6 +1493,76 @@ mod tests {
         assert!(is_font_data(b"OTTOfont"));
         assert!(!is_font_data(b"<html>"));
         assert!(!is_font_data(b"OT"));
+    }
+
+    #[test]
+    fn google_font_css_keeps_ttf_and_otf_and_drops_woff2() {
+        let css = "@font-face{src:url(https://fonts.gstatic.com/s/tilt/v1/a.woff2) format('woff2'),url(https://fonts.gstatic.com/s/tilt/v1/a.ttf) format('truetype')}";
+        assert_eq!(google_face_urls(css), ["https://fonts.gstatic.com/s/tilt/v1/a.ttf"]);
+        assert!(google_face_urls("url(https://fonts.gstatic.com/s/a.woff2)").is_empty());
+        assert!(google_face_urls("url(https://evil.example/a.ttf)").is_empty());
+        assert!(google_font_url(
+            "https://fonts.googleapis.com/css2?family=Tilt+Neon&display=swap"
+        ));
+        assert!(!google_font_url("https://fonts.gstatic.com/s/a.ttf\" -o evil"));
+    }
+
+    #[test]
+    fn theme_font_sync_does_not_require_the_resolve_hook() {
+        use std::ffi::OsStr;
+        assert!(!font_loader_enabled(None, None));
+        assert!(theme_font_sync_enabled(None));
+        assert!(!theme_font_sync_enabled(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn ui_family_replaces_inline_gg_sans_and_leaves_monospace_alone() {
+        let plan = FamilyPlan {
+            ui: Some("Tilt Neon"),
+            code: None,
+            last_ui: None,
+            last_code: None,
+        };
+        assert_eq!(replacement("gg sans", &plan), Some("Tilt Neon"));
+        assert_eq!(replacement("gg sans mono", &plan), None);
+        assert_eq!(replacement("gg mono", &plan), None);
+        assert_eq!(replacement("monospace", &plan), None);
+        assert_eq!(replacement("Tilt Neon", &plan), None);
+        assert_eq!(replacement("Other", &plan), None);
+        let with_code = FamilyPlan {
+            ui: Some("Tilt Neon"),
+            code: Some("JetBrains Mono"),
+            last_ui: None,
+            last_code: None,
+        };
+        assert_eq!(replacement("monospace", &with_code), Some("JetBrains Mono"));
+        let cleared = FamilyPlan {
+            ui: None,
+            code: None,
+            last_ui: Some("Tilt Neon"),
+            last_code: Some("JetBrains Mono"),
+        };
+        assert_eq!(replacement("Tilt Neon", &cleared), Some("gg sans"));
+        assert_eq!(replacement("JetBrains Mono", &cleared), Some("gg sans mono"));
+        assert_eq!(replacement("gg sans", &cleared), None);
+    }
+
+    #[test]
+    fn arc_families_are_not_read_and_static_gg_sans_is() {
+        let mut arc = [0u8; 24];
+        arc[0] = 0x19;
+        arc[8..16].copy_from_slice(&1usize.to_le_bytes());
+        arc[16..24].copy_from_slice(&7usize.to_le_bytes());
+        assert!(readable_family(&arc).is_none());
+
+        let text = "gg sans";
+        let mut raw = [0u8; 24];
+        raw[0] = 0x18;
+        raw[8..16].copy_from_slice(&(text.as_ptr() as usize).to_le_bytes());
+        raw[16..24].copy_from_slice(&text.len().to_le_bytes());
+        assert_eq!(readable_family(&raw), Some("gg sans"));
+        let inline = gpui_inline_shared_str("Tilt Neon").unwrap();
+        assert_eq!(read_gpui_shared_str(&inline), Some("Tilt Neon"));
     }
 
     #[test]
@@ -1038,6 +1665,25 @@ mod tests {
                 "ARM64 argument forwarding validation is not available"
             );
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn diagnose_theme_font_capture() {
+        let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+            println!("EQUICORD_TEST_PE not set, skipping");
+            return;
+        };
+        let found = locate_font_registration(&image).expect("font registration");
+        let source = text_system_source(&image, &found).expect("TextSystem receiver");
+        println!(
+            "add_fonts {:#x} alloc {:#x} wrapper {:#x} source {source:?}",
+            found.add_fonts - image.base,
+            found.alloc - image.base,
+            found.wrapper - image.base
+        );
+        crate::utils::arguments::forwards(&image, found.wrapper, 2)
+            .unwrap_or_else(|error| panic!("{}", error.describe("font registration wrapper")));
     }
 
     #[test]

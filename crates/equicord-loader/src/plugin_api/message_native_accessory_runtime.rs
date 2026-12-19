@@ -323,23 +323,24 @@ pub(crate) fn append_nickname_icons(node: usize, icons: Vec<crate::plugin_api::n
     append_view(node, HostedContent::Nickname(icons))
 }
 
-fn append_view(node: usize, content: HostedContent) -> usize {
-    let Some(targets) = TARGETS.get() else { return node };
+fn try_append_view(node: usize, content: HostedContent) -> Option<usize> {
+    let targets = TARGETS.get()?;
     let workspace = std::num::NonZeroU64::new(crate::patches::open_channel::workspace_accessory_id())
-        .or_else(|| std::num::NonZeroU64::new(gpui::workspace_id()));
-    let Some(workspace) = workspace else { return node };
-    let Some(view) = PreparedView::new(content, workspace.get() as usize, targets) else {
-        return node;
-    };
-    view.append_to(node, targets)
+        .or_else(|| std::num::NonZeroU64::new(gpui::workspace_id()))?;
+    let view = PreparedView::new(content, workspace.get() as usize, targets)?;
+    Some(view.append_to(node, targets))
+}
+
+fn append_view(node: usize, content: HostedContent) -> usize {
+    try_append_view(node, content).unwrap_or(node)
 }
 
 pub(crate) fn hosts_views() -> bool {
     TARGETS.get().is_some()
 }
 
-pub(crate) fn append_popover_buttons(node: usize, entries: Vec<ExtensionEntry>, row: RowIds) -> usize {
-    append_view(node, HostedContent::Popover(entries, row))
+pub(crate) fn try_append_popover_buttons(node: usize, entries: Vec<ExtensionEntry>, row: RowIds) -> Option<usize> {
+    try_append_view(node, HostedContent::Popover(entries, row))
 }
 
 pub(crate) fn decorations_box(decorations: HeaderDecorations, fill: impl FnOnce(usize) -> usize) -> Option<usize> {

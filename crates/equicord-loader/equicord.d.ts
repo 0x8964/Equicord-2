@@ -1203,23 +1203,6 @@ declare const equicord: {
         notifySurfaceClassesChanged(surface: Equicord.SurfaceId): void;
         getSurfaceData(surface: Equicord.SurfaceId): Readonly<Record<string, string>>;
     };
-    readonly log: {
-        info(...args: unknown[]): void;
-        warn(...args: unknown[]): void;
-        error(...args: unknown[]): void;
-    };
-    readonly storage: {
-        get<T = any>(key: string, fallback?: T): T;
-        set(key: string, value: Equicord.Json): void;
-        delete(key: string): void;
-    };
-    /** Rich notifications with persistent Notification Log. */
-    readonly notifications: {
-        show(data: string | Equicord.NotificationData): void;
-        getLog(): Equicord.NotificationLogEntry[];
-        delete(id: string): boolean;
-        clear(): void;
-    };
     /** Cloud sync status and manual triggers. */
     readonly cloud: {
         status(): Equicord.CloudStatus;

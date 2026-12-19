@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::utils::arguments;
 use crate::utils::flow::{self, Holder, Value};
@@ -21,13 +21,34 @@ static HOVER_BAR_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static REACT_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static MESSAGE_FIELD: AtomicUsize = AtomicUsize::new(0);
 static IN_HOVER_BAR: AtomicBool = AtomicBool::new(false);
+static CLAIMED_POPOVER: AtomicU64 = AtomicU64::new(0);
+
+fn claimed_hover_bar(hook_installed: bool, hosted: bool, hovered: u64, claimed: u64) -> bool {
+    hook_installed && hosted && hovered != 0 && claimed == hovered
+}
 
 pub(crate) fn buttons_in_hover_bar() -> bool {
     #[cfg(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")))]
     let hosted = crate::plugin_api::message_decorations::hosts_views();
     #[cfg(not(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
     let hosted = false;
-    hosted && IN_HOVER_BAR.load(Ordering::Acquire)
+    claimed_hover_bar(
+        IN_HOVER_BAR.load(Ordering::Acquire),
+        hosted,
+        crate::plugin_api::message_decorations::hovered_message_id(),
+        CLAIMED_POPOVER.load(Ordering::Acquire),
+    )
+}
+
+pub(crate) fn note_hover_attachment(message: u64, attached: bool) {
+    if message == 0 {
+        return;
+    }
+    if attached {
+        CLAIMED_POPOVER.store(message, Ordering::Release);
+    } else if CLAIMED_POPOVER.load(Ordering::Acquire) == message {
+        CLAIMED_POPOVER.store(0, Ordering::Release);
+    }
 }
 
 #[cfg(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")))]
@@ -476,6 +497,16 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use crate::utils::image::testing::load;
     use crate::utils::pins::{Address, Offset, Pins};
+
+    #[test]
+    fn the_floating_bar_stays_until_native_append_claims_the_hovered_message() {
+        assert!(!super::claimed_hover_bar(true, true, 10, 0));
+        assert!(!super::claimed_hover_bar(true, true, 10, 11));
+        assert!(!super::claimed_hover_bar(true, false, 10, 10));
+        assert!(!super::claimed_hover_bar(false, true, 10, 10));
+        assert!(!super::claimed_hover_bar(true, true, 0, 0));
+        assert!(super::claimed_hover_bar(true, true, 10, 10));
+    }
 
     #[test]
     fn locates_message_popover_hook() {

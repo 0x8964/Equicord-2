@@ -181,6 +181,37 @@ fn recompute_active_slots(reg: &[ExtensionEntry]) {
     ACTIVE_SLOTS.store(mask, Ordering::Release);
 }
 
+/// Composer, account, header, member, and profile views keep their last tree until GPUI is told to draw again.
+fn paints_cached_view(slot: &str) -> bool {
+    matches!(
+        slot,
+        "chat_button"
+            | "user_area"
+            | "header_bar"
+            | "member_list"
+            | "server_list"
+            | "nickname_icon"
+            | "profile_section"
+    )
+}
+
+fn invalidate_painted_slot(slot: &str) {
+    if slot == "chat_button" {
+        crate::plugin_api::chat_buttons::sync_menu();
+    }
+    if paints_cached_view(slot) {
+        crate::components::gpui::redraw_workspace();
+    } else if slot == "expression_picker" {
+        crate::components::expression_picker::redraw();
+    } else if slot == "gif_picker" {
+        crate::components::gif_picker::redraw();
+    }
+}
+
+fn message_slot(slot: &str) -> bool {
+    matches!(slot, "message_accessory" | "message_decoration" | "message_popover")
+}
+
 pub fn register(owner: &str, slot: &str, target: &str, id: &str, meta: Value) -> Result<(), String> {
     if !VALID_SLOTS.contains(&slot) {
         return Err(format!("unknown UI extension slot: {slot}"));
@@ -235,15 +266,10 @@ pub fn register(owner: &str, slot: &str, target: &str, id: &str, meta: Value) ->
     let row_factory = slot != "message_accessory" && reg.last().is_some_and(super::message_accessories::is_factory);
     recompute_active_slots(&reg);
     drop(reg);
-    if slot == "chat_button" {
-        crate::plugin_api::chat_buttons::sync_menu();
-    }
     if slot == "message_accessory" || row_factory {
         redraw_accessories(accessory_factory || row_factory);
     }
-    if slot == "header_bar" {
-        crate::components::gpui::redraw_workspace();
-    }
+    invalidate_painted_slot(slot);
     Ok(())
 }
 
@@ -288,11 +314,11 @@ pub fn unregister(owner: &str, slot: &str, target: &str, id: &str) -> bool {
         recompute_active_slots(&reg);
     }
     drop(reg);
-    if changed && slot == "chat_button" {
-        crate::plugin_api::chat_buttons::sync_menu();
-    }
-    if changed && slot == "message_accessory" {
-        redraw_accessories(factory_removed);
+    if changed {
+        invalidate_painted_slot(slot);
+        if message_slot(slot) {
+            redraw_accessories(factory_removed);
+        }
     }
     changed
 }
@@ -317,14 +343,8 @@ pub fn update(owner: &str, slot: &str, target: &str, id: &str, patch: Value) -> 
         entry.meta = patch;
     }
     drop(reg);
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    if slot == "gif_picker" {
-        crate::components::gif_picker::redraw();
-    }
-    if slot == "expression_picker" {
-        crate::components::expression_picker::redraw();
-    }
-    if slot == "message_accessory" {
+    invalidate_painted_slot(slot);
+    if message_slot(slot) {
         redraw_accessories(false);
     }
     if menu {
@@ -338,21 +358,49 @@ pub fn clear_owner(owner: &str) {
     let before = reg.len();
     let mut accessories_removed = false;
     let mut factory_removed = false;
+    let mut chat = false;
+    let mut painted = false;
+    let mut expression = false;
+    let mut gif = false;
+    let mut messages = false;
     reg.retain(|entry| {
         if entry.owner != owner {
             return true;
         }
-        if entry.slot == "message_accessory" {
-            accessories_removed = true;
-            factory_removed |= super::message_accessories::is_factory(entry);
+        match entry.slot.as_str() {
+            "message_accessory" => {
+                accessories_removed = true;
+                factory_removed |= super::message_accessories::is_factory(entry);
+                messages = true;
+            }
+            "message_decoration" | "message_popover" => messages = true,
+            "chat_button" => {
+                chat = true;
+                painted = true;
+            }
+            "expression_picker" => expression = true,
+            "gif_picker" => gif = true,
+            slot if paints_cached_view(slot) => painted = true,
+            _ => {}
         }
         false
     });
     if reg.len() != before {
         recompute_active_slots(&reg);
         drop(reg);
-        crate::plugin_api::chat_buttons::sync_menu();
-        if accessories_removed {
+        if chat {
+            crate::plugin_api::chat_buttons::sync_menu();
+        }
+        if painted {
+            crate::components::gpui::redraw_workspace();
+        }
+        if expression {
+            crate::components::expression_picker::redraw();
+        }
+        if gif {
+            crate::components::gif_picker::redraw();
+        }
+        if accessories_removed || messages {
             redraw_accessories(factory_removed);
         }
     }
@@ -395,12 +443,42 @@ pub fn on_setting_changed(key: &str) {
         return;
     }
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
+    let mut chat = false;
+    let mut painted = false;
+    let mut expression = false;
+    let mut gif = false;
+    let mut messages = false;
     for e in reg.iter_mut() {
         e.hidden = is_hidden(&e.slot, &e.owner, &e.id);
+        match e.slot.as_str() {
+            "chat_button" => {
+                chat = true;
+                painted = true;
+            }
+            "expression_picker" => expression = true,
+            "gif_picker" => gif = true,
+            slot if message_slot(slot) => messages = true,
+            slot if paints_cached_view(slot) => painted = true,
+            _ => {}
+        }
     }
     recompute_active_slots(&reg);
     drop(reg);
-    crate::plugin_api::chat_buttons::sync_menu();
+    if chat {
+        crate::plugin_api::chat_buttons::sync_menu();
+    }
+    if painted {
+        crate::components::gpui::redraw_workspace();
+    }
+    if expression {
+        crate::components::expression_picker::redraw();
+    }
+    if gif {
+        crate::components::gif_picker::redraw();
+    }
+    if messages {
+        redraw_accessories(false);
+    }
 }
 
 pub fn set_hidden(slot: &str, owner: &str, id: &str, hidden: bool) {
@@ -428,10 +506,8 @@ pub fn set_hidden(slot: &str, owner: &str, id: &str, hidden: bool) {
     }
     recompute_active_slots(&reg);
     drop(reg);
-    if slot == "chat_button" {
-        crate::plugin_api::chat_buttons::sync_menu();
-    }
-    if slot == "message_accessory" || factory_changed {
+    invalidate_painted_slot(slot);
+    if message_slot(slot) {
         redraw_accessories(factory_changed);
     }
 }
@@ -730,6 +806,20 @@ mod tests {
         ] {
             id.store(0, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn cached_views_refresh_and_menus_do_not() {
+        assert!(paints_cached_view("chat_button"));
+        assert!(paints_cached_view("user_area"));
+        assert!(paints_cached_view("header_bar"));
+        assert!(paints_cached_view("member_list"));
+        assert!(paints_cached_view("server_list"));
+        assert!(paints_cached_view("nickname_icon"));
+        assert!(paints_cached_view("profile_section"));
+        assert!(!paints_cached_view("context_menu"));
+        assert!(!paints_cached_view("message_popover"));
+        assert!(!paints_cached_view("expression_picker"));
     }
 
     #[test]

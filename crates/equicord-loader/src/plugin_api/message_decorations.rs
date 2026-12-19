@@ -1773,12 +1773,16 @@ thread_local! {
 
 #[cfg(any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) fn append_hover_bar_buttons(bar: usize, message: u64) -> usize {
+    let finish = |attached: Option<usize>| {
+        super::message_popover::note_hover_attachment(message, attached.is_some());
+        attached.unwrap_or(bar)
+    };
     if bar == 0
         || !gpui::is_ready()
         || !crate::plugin_api::extensions::is_snowflake(message)
         || !crate::plugin_api::extensions::has_visible_slot(RowKind::Popover.slot())
     {
-        return bar;
+        return finish(None);
     }
     let rendered = RENDERED_ROWS
         .lock()
@@ -1790,7 +1794,7 @@ pub(crate) fn append_hover_bar_buttons(bar: usize, message: u64) -> usize {
         let live = crate::plugin_api::extensions::live_context();
         (live.message_id == message && live.channel_id != 0).then_some(live.channel_id)
     });
-    let Some(channel) = channel else { return bar };
+    let Some(channel) = channel else { return finish(None) };
     let (message_str, channel_str) = (message.to_string(), channel.to_string());
     let author = crate::api::state::message_author(&channel_str, &message_str).unwrap_or_default();
     let [popovers] = crate::plugin_api::extensions::visible_matching([RowKind::Popover.slot()], |e| {
@@ -1798,14 +1802,16 @@ pub(crate) fn append_hover_bar_buttons(bar: usize, message: u64) -> usize {
     });
     let entries = super::message_accessories::resolve_nodes(RowKind::Popover.slot(), channel, message, popovers);
     if entries.is_empty() {
-        return bar;
+        return finish(None);
     }
     let row = RowIds {
         message,
         channel,
         author: author.parse().unwrap_or(0),
     };
-    native_accessories::runtime::append_popover_buttons(bar, entries, row)
+    finish(native_accessories::runtime::try_append_popover_buttons(
+        bar, entries, row,
+    ))
 }
 
 fn popover_bar(g: &Gpui, entries: &[ExtensionEntry], row: RowIds) -> Div {

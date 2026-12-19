@@ -722,6 +722,7 @@ fn surface_style_replaces_the_native_box_shadow_vector() {
         opacity: 0,
         font_size: None,
         font_weight: None,
+        font_family: None,
         display: None,
         position: None,
         sizes: [None; 7],

@@ -306,7 +306,8 @@ mod native {
         header_call: Option<(usize, usize)>,
         username_row: usize,
         user_offset: usize,
-        full: FullRow,
+        full: Option<FullRow>,
+        full_error: Option<String>,
     }
 
     struct FullRow {
@@ -607,13 +608,17 @@ mod native {
             }
         }
         let user_offset = locate_profile_bodies(image)?.card_user;
-        let full = full_row(image, profile, header, &modal, abi)?;
+        let (full, full_error) = match full_row(image, profile, header, &modal, abi) {
+            Ok(full) => (Some(full), None),
+            Err(error) => (None, Some(error)),
+        };
         Ok(Sites {
             profile,
             header_call,
             username_row,
             user_offset,
             full,
+            full_error,
         })
     }
 
@@ -621,13 +626,15 @@ mod native {
         if card.is_null() {
             return render();
         }
-        // SAFETY: the render call supplies a live card with the user and mode fields verified by the locator.
+        let mode = MODE_OFFSET.load(Ordering::Relaxed);
+        // SAFETY: the render call supplies a live card. The mode byte is read only after the
+        // locator stored a non-zero offset; a missing profile mode stays in compact layout.
         let (user, full) = unsafe {
             (
                 card.add(USER_OFFSET.load(Ordering::Relaxed))
                     .cast::<u64>()
                     .read_unaligned(),
-                card.add(MODE_OFFSET.load(Ordering::Relaxed)).read() == 1,
+                mode != 0 && card.add(mode).read() == 1,
             )
         };
         struct Restore((u64, bool));
@@ -721,7 +728,10 @@ mod native {
             Err(error) => return format!("nickname_icons: {error}"),
         };
         USER_OFFSET.store(sites.user_offset, Ordering::Relaxed);
-        MODE_OFFSET.store(sites.full.mode_offset, Ordering::Relaxed);
+        MODE_OFFSET.store(
+            sites.full.as_ref().map_or(0, |full| full.mode_offset),
+            Ordering::Relaxed,
+        );
         let row_hook = (sites.username_row, username_row as *const () as usize, &USERNAME_ROW);
         #[cfg(target_arch = "x86_64")]
         let hooks = {
@@ -769,20 +779,29 @@ mod native {
         };
         match hooks {
             Ok(()) => {
+                let Some(full) = sites.full else {
+                    return format!(
+                        "nickname_icons: hooked inline username row at {:#x}; full profile unsupported: {}",
+                        sites.username_row - image.base,
+                        sites
+                            .full_error
+                            .unwrap_or_else(|| "profile mode field is missing".to_owned())
+                    );
+                };
                 match replace_direct_call(
                     image,
-                    sites.full.site,
-                    sites.full.target,
+                    full.site,
+                    full.target,
                     full_username_row as *const () as usize,
                     || {
-                        FULL_ROW.store(sites.full.target, Ordering::Release);
+                        FULL_ROW.store(full.target, Ordering::Release);
                         Ok(())
                     },
                 ) {
                     Ok(()) => format!(
                         "nickname_icons: hooked inline username row at {:#x} and full profile at {:#x}",
                         sites.username_row - image.base,
-                        sites.full.site - image.base
+                        full.site - image.base
                     ),
                     Err(error) => {
                         FULL_ROW.store(0, Ordering::Relaxed);
@@ -809,13 +828,17 @@ mod native {
             if let Some((site, target)) = sites.header_call {
                 assert!(image.call_refs(target).contains(&site));
             }
-            let header = image.function_start(sites.full.site).expect("full profile header");
-            assert!(
-                image
-                    .branches_of(header, Callees::DIRECT_AND_SLOT_CALLS)
-                    .contains(&(sites.full.site, sites.full.target)),
-                "verified full profile username call"
-            );
+            if let Some(full) = sites.full {
+                let header = image.function_start(full.site).expect("full profile header");
+                assert!(
+                    image
+                        .branches_of(header, Callees::DIRECT_AND_SLOT_CALLS)
+                        .contains(&(full.site, full.target)),
+                    "verified full profile username call"
+                );
+            } else {
+                assert!(sites.full_error.is_some(), "{variable}: full profile error");
+            }
         }
     }
 }

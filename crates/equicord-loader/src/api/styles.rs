@@ -1069,7 +1069,14 @@ pub fn active_palette_for_mode(is_light: bool) -> ThemePalette {
         return ThemePalette::default();
     }
     let vars = parse_css_variables_for_mode(&css, is_light);
-    palette_from_vars(vars)
+    let mut palette = palette_from_vars(vars.clone());
+    if palette.font_ui.is_none()
+        && let Some(declared) = declared_ui_font_value(&css)
+    {
+        let resolved = resolve_css_vars(&vars, &declared, 8);
+        palette.font_ui = first_custom_family(&resolved);
+    }
+    palette
 }
 
 fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette {
@@ -1189,37 +1196,8 @@ fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette {
         })
         .collect();
     let font = |name: &str| {
-        const STOCK: [&str; 11] = [
-            "gg sans",
-            "gg mono",
-            "gg sans mono",
-            "ggsans",
-            "serif",
-            "sans-serif",
-            "monospace",
-            "system-ui",
-            "inherit",
-            "initial",
-            "unset",
-        ];
         let value = resolve_css_vars(&vars, vars.get(name)?, 8);
-        let first = value
-            .split(',')
-            .map(|family| strip_important(family).trim_matches(['"', '\'', ' ']))
-            .find(|family| !family.is_empty())?;
-        if STOCK.iter().any(|stock| first.eq_ignore_ascii_case(stock)) {
-            return None;
-        }
-        // Google Fonts is case sensitive and themes often write the name in lowercase.
-        if first.chars().any(char::is_uppercase) {
-            return Some(first.to_owned());
-        }
-        let words = first.split(' ').map(|word| {
-            let mut letters = word.chars();
-            let initial = letters.next().map(|c| c.to_ascii_uppercase());
-            initial.into_iter().chain(letters).collect::<String>()
-        });
-        Some(words.collect::<Vec<_>>().join(" "))
+        first_custom_family(&value)
     };
     // There is no Discord variable for this, these are the names popular themes use.
     let switched_off = vars
@@ -1241,7 +1219,9 @@ fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette {
             .map(str::to_owned)
     });
     ThemePalette {
-        font_ui: font("--font-primary"),
+        font_ui: font("--font-primary")
+            .or_else(|| font("--font-display"))
+            .or_else(|| font("--font-headline")),
         font_code: font("--font-code"),
         background_image,
         bg_rgb: window_bg.map(|(_, rgb)| rgb),
@@ -1255,6 +1235,266 @@ fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette {
         text_rgb: text.map(|(_, rgb)| rgb),
         muted_rgb: muted.map(|(_, rgb)| rgb),
         tokens,
+    }
+}
+
+const STOCK_FONT_FAMILIES: [&str; 11] = [
+    "gg sans",
+    "gg mono",
+    "gg sans mono",
+    "ggsans",
+    "serif",
+    "sans-serif",
+    "monospace",
+    "system-ui",
+    "inherit",
+    "initial",
+    "unset",
+];
+
+/// The first family that is not one of Discord's own faces or a CSS generic.
+/// Lowercase Google names are title-cased because the font service is case sensitive.
+fn first_custom_family(value: &str) -> Option<String> {
+    let first = value
+        .split(',')
+        .map(|family| strip_important(family).trim_matches(['"', '\'', ' ']))
+        .find(|family| !family.is_empty())?;
+    if STOCK_FONT_FAMILIES
+        .iter()
+        .any(|stock| first.eq_ignore_ascii_case(stock))
+    {
+        return None;
+    }
+    if first.chars().any(char::is_uppercase) {
+        return Some(first.to_owned());
+    }
+    let words = first.split(' ').map(|word| {
+        let mut letters = word.chars();
+        let initial = letters.next().map(|c| c.to_ascii_uppercase());
+        initial.into_iter().chain(letters).collect::<String>()
+    });
+    Some(words.collect::<Vec<_>>().join(" "))
+}
+
+/// `font-family` on `*`, `:root`, `html`, or `body` is a UI-font directive.
+/// Element selectors and `:not(...)` lists are not surface matches; grouping
+/// pseudos are only stripped so `*:not(code)` still counts as universal.
+fn declared_ui_font_value(css: &str) -> Option<String> {
+    let bytes = css.as_bytes();
+    let mut index = 0;
+    let mut found = None;
+    scan_font_stylesheet(bytes, &mut index, &mut found);
+    found
+}
+
+fn scan_font_stylesheet(bytes: &[u8], index: &mut usize, found: &mut Option<String>) {
+    while *index < bytes.len() {
+        skip_css_noise(bytes, index);
+        if *index >= bytes.len() || bytes[*index] == b'}' {
+            return;
+        }
+        if bytes[*index] == b'@' {
+            while *index < bytes.len() && bytes[*index] != b'{' && bytes[*index] != b';' {
+                if bytes[*index] == b'\'' || bytes[*index] == b'"' {
+                    skip_css_string(bytes, index);
+                } else {
+                    *index += 1;
+                }
+            }
+            if *index < bytes.len() && bytes[*index] == b'{' {
+                *index += 1;
+                scan_font_stylesheet(bytes, index, found);
+                if *index < bytes.len() && bytes[*index] == b'}' {
+                    *index += 1;
+                }
+            } else if *index < bytes.len() {
+                *index += 1;
+            }
+            continue;
+        }
+        let start = *index;
+        while *index < bytes.len() && bytes[*index] != b'{' && bytes[*index] != b'}' {
+            if bytes[*index] == b'\'' || bytes[*index] == b'"' {
+                skip_css_string(bytes, index);
+            } else if bytes[*index] == b'/' && bytes.get(*index + 1) == Some(&b'*') {
+                skip_css_comment(bytes, index);
+            } else {
+                *index += 1;
+            }
+        }
+        if *index >= bytes.len() || bytes[*index] != b'{' {
+            return;
+        }
+        let selector = &bytes[start..*index];
+        *index += 1;
+        if selector_is_universal(selector) {
+            scan_font_declarations(bytes, index, found);
+        } else {
+            skip_css_block(bytes, index);
+        }
+    }
+}
+
+fn scan_font_declarations(bytes: &[u8], index: &mut usize, found: &mut Option<String>) {
+    while *index < bytes.len() {
+        skip_css_noise(bytes, index);
+        if *index >= bytes.len() {
+            return;
+        }
+        if bytes[*index] == b'}' {
+            *index += 1;
+            return;
+        }
+        let start = *index;
+        while *index < bytes.len() && !matches!(bytes[*index], b';' | b'{' | b'}') {
+            if bytes[*index] == b'\'' || bytes[*index] == b'"' {
+                skip_css_string(bytes, index);
+            } else if bytes[*index] == b'/' && bytes.get(*index + 1) == Some(&b'*') {
+                skip_css_comment(bytes, index);
+            } else {
+                *index += 1;
+            }
+        }
+        let chunk = std::str::from_utf8(&bytes[start..*index]).unwrap_or("");
+        if *index < bytes.len() && bytes[*index] == b'{' {
+            *index += 1;
+            skip_css_block(bytes, index);
+            continue;
+        }
+        if let Some(value) = chunk.split_once(':').and_then(|(name, value)| {
+            name.trim()
+                .eq_ignore_ascii_case("font-family")
+                .then_some(strip_important(value).trim())
+        }) {
+            // Keep the raw list so `var(--font-primary)` still resolves. The caller
+            // drops stock and generic families afterwards.
+            *found = Some(value.to_owned());
+        }
+        if *index < bytes.len() && bytes[*index] == b';' {
+            *index += 1;
+        }
+    }
+}
+
+fn selector_is_universal(selector: &[u8]) -> bool {
+    let Ok(selector) = std::str::from_utf8(selector) else {
+        return false;
+    };
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0i32;
+    for (at, byte) in selector.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(&selector[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&selector[start..]);
+    !parts.is_empty() && parts.iter().copied().all(universal_selector_part)
+}
+
+fn universal_selector_part(part: &str) -> bool {
+    let reduced = strip_grouping_pseudos(part);
+    let reduced = reduced.trim();
+    reduced == "*"
+        || reduced.eq_ignore_ascii_case(":root")
+        || reduced.eq_ignore_ascii_case("html")
+        || reduced.eq_ignore_ascii_case("body")
+}
+
+fn strip_grouping_pseudos(part: &str) -> String {
+    let bytes = part.as_bytes();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(after) = grouping_pseudo_end(bytes, index) {
+            index = after;
+            continue;
+        }
+        out.push(bytes[index] as char);
+        index += 1;
+    }
+    out
+}
+
+fn grouping_pseudo_end(bytes: &[u8], index: usize) -> Option<usize> {
+    let rest = bytes.get(index..)?;
+    let name_len = [b":not(" as &[u8], b":is(", b":where("]
+        .into_iter()
+        .find(|name| rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name))?
+        .len();
+    let mut depth = 0i32;
+    for (offset, byte) in rest.iter().enumerate().skip(name_len - 1) {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index + offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn skip_css_noise(bytes: &[u8], index: &mut usize) {
+    loop {
+        while *index < bytes.len() && bytes[*index].is_ascii_whitespace() {
+            *index += 1;
+        }
+        if *index + 1 < bytes.len() && bytes[*index] == b'/' && bytes[*index + 1] == b'*' {
+            skip_css_comment(bytes, index);
+            continue;
+        }
+        break;
+    }
+}
+
+fn skip_css_comment(bytes: &[u8], index: &mut usize) {
+    *index = (*index + 2).min(bytes.len());
+    while *index + 1 < bytes.len() && !(bytes[*index] == b'*' && bytes[*index + 1] == b'/') {
+        *index += 1;
+    }
+    *index = (*index + 2).min(bytes.len());
+}
+
+fn skip_css_string(bytes: &[u8], index: &mut usize) {
+    let quote = bytes[*index];
+    *index += 1;
+    while *index < bytes.len() && bytes[*index] != quote {
+        if bytes[*index] == b'\\' {
+            *index += 1;
+        }
+        *index += 1;
+    }
+    if *index < bytes.len() {
+        *index += 1;
+    }
+}
+
+fn skip_css_block(bytes: &[u8], index: &mut usize) {
+    let mut depth = 1i32;
+    while *index < bytes.len() && depth > 0 {
+        match bytes[*index] {
+            b'/' if bytes.get(*index + 1) == Some(&b'*') => skip_css_comment(bytes, index),
+            b'\'' | b'"' => skip_css_string(bytes, index),
+            b'{' => {
+                depth += 1;
+                *index += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                *index += 1;
+            }
+            _ => *index += 1,
+        }
     }
 }
 
@@ -1573,6 +1813,62 @@ mod tests {
             read(".x { background-image: url(https://a.test/e.png) }").background_image,
             None
         );
+    }
+
+    #[test]
+    fn tilt_neon_variables_set_the_ui_font_and_leave_code_unset() {
+        let css = "
+            @import url('https://fonts.googleapis.com/css2?family=Tilt+Neon&display=swap');
+            :root {
+                --font-primary: 'Tilt Neon', system-ui, sans-serif;
+                --font-display: 'Tilt Neon', system-ui, sans-serif;
+                --font-headline: 'Tilt Neon', system-ui, sans-serif;
+            }
+            *:not(code):not(code *):not(pre):not(pre *):not(kbd):not(samp) {
+                font-family: 'Tilt Neon', system-ui, sans-serif !important;
+            }
+        ";
+        let pal = palette_from_vars(parse_css_variables_for_mode(css, false));
+        assert_eq!(pal.font_ui.as_deref(), Some("Tilt Neon"));
+        assert_eq!(pal.font_code, None);
+        let declared = declared_ui_font_value(css).expect("universal font-family");
+        assert_eq!(first_custom_family(&declared).as_deref(), Some("Tilt Neon"));
+    }
+
+    #[test]
+    fn a_universal_font_family_is_a_directive_and_element_selectors_are_not() {
+        assert_eq!(
+            first_custom_family(
+                &declared_ui_font_value("code, pre, kbd { font-family: 'Comic Sans MS'; }").unwrap_or_default()
+            )
+            .as_deref(),
+            None
+        );
+        assert!(declared_ui_font_value("code, pre { font-family: Poppins; }").is_none());
+        let css = "body, :root { font-family: 'tilt neon', sans-serif; } code { font-family: monospace; }";
+        assert_eq!(
+            first_custom_family(&declared_ui_font_value(css).unwrap()).as_deref(),
+            Some("Tilt Neon")
+        );
+        assert_eq!(
+            first_custom_family(
+                &declared_ui_font_value("* { font-family: Poppins; } html { font-family: 'gg sans'; }").unwrap()
+            )
+            .as_deref(),
+            None
+        );
+    }
+
+    #[test]
+    fn display_and_headline_fill_the_ui_font_when_primary_is_missing() {
+        let css = ":root { --font-headline: 'tilt neon', system-ui; --font-primary: 'gg sans', sans-serif; }";
+        let pal = palette_from_vars(parse_css_variables_for_mode(css, false));
+        assert_eq!(pal.font_ui.as_deref(), Some("Tilt Neon"));
+        let only_display = palette_from_vars(parse_css_variables_for_mode(
+            ":root { --font-display: Poppins; }",
+            false,
+        ));
+        assert_eq!(only_display.font_ui.as_deref(), Some("Poppins"));
     }
 
     #[test]

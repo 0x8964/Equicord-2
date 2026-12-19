@@ -26,6 +26,8 @@ Ids combine with `>`, descendant selectors, `:hover`, `:focus-within`, `:is`, `:
 
 Supported properties: `opacity`, `color`, `background` and `background-color`, `border-color`, `border-width`, `border-radius`, `box-shadow` (px lengths), `padding`, `gap`, sizes, `inset`, `position`, `display`, `flex`, `flex-wrap`, `align-items`, `justify-content`, `overflow`, `font-size`, `font-weight`, `transform`, `transition`, `pointer-events`, `z-index` and `grid-template-rows` and `-columns`.
 
+`font-family` is not one of those per-element properties, and element selectors such as `code`, `pre`, `kbd` and `samp` are not matched. A `font-family` on `*`, `:root`, `html` or `body` — including after `:not`, `:is` or `:where` — is only a UI-font directive, the same role as `--font-primary`. `--font-display` and `--font-headline` fill that in when `--font-primary` does not name a custom family. Code stays Discord's monospace unless `--font-code` names another family. The experimental `TextSystem::resolve_font` hook stays off unless `EQUICORD_ENABLE_FONT_LOADER=1`.
+
 Pictures need an `https://` URL and work on Windows only for now:
 
 - `background-image: url(...)`, or `background` with a `url(...)` in it, draws behind the element.

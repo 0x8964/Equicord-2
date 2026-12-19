@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use iced_x86::{FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
@@ -15,6 +15,7 @@ pub(super) struct ComputedFields {
     pub(super) opacity: usize,
     pub(super) font_size: Option<usize>,
     pub(super) font_weight: Option<usize>,
+    pub(super) font_family: Option<usize>,
     pub(super) display: Option<usize>,
     pub(super) position: Option<usize>,
     pub(super) sizes: [Option<usize>; 7],
@@ -151,6 +152,9 @@ impl ComputedFields {
 
         let text = text_fields(image, &code, input, output, layout).unwrap_or_default();
         let mut fields = Self::from_copies(layout, mapped, enum_byte, text)?;
+        fields.font_family = layout
+            .font_family
+            .and_then(|field| copied_font_family(image, &code, input, output, field));
         fields.box_shadow = layout
             .box_shadow
             .and_then(|field| x64_shadows(image, &code, input, output, field));
@@ -175,6 +179,7 @@ impl ComputedFields {
             opacity: mapped(layout.opacity + 4)?.checked_sub(4)?,
             font_size,
             font_weight,
+            font_family: None,
             display: enum_byte(layout.display, u8::MAX),
             position: enum_byte(layout.position, 2),
             sizes: [
@@ -617,6 +622,345 @@ fn arm64_copies(image: &Image, code: &[(usize, Ins)], input: u8, output: u8) -> 
         })
         .collect()
 }
+fn is_xmm_move(ins: &Instruction) -> bool {
+    matches!(
+        ins.mnemonic(),
+        Mnemonic::Movups | Mnemonic::Movdqu | Mnemonic::Movdqa | Mnemonic::Movaps
+    )
+}
+
+fn copied_shared_string(code: &[Instruction], input: Register, output: Register, source: usize) -> Option<usize> {
+    let mut found = BTreeSet::new();
+    for (index, load) in code.iter().enumerate() {
+        if !is_xmm_move(load)
+            || load.op0_kind() != OpKind::Register
+            || load.op1_kind() != OpKind::Memory
+            || load.memory_base() != input
+            || load.memory_index() != Register::None
+            || load.memory_size().size() != 16
+            || load.memory_displacement64() as usize != source
+        {
+            continue;
+        }
+        let xmm = load.op0_register();
+        let mut head = None;
+        let mut tail_reg = None;
+        let mut tail = None;
+        for insn in code.iter().skip(index + 1).take(24) {
+            if insn.mnemonic() == Mnemonic::Call {
+                break;
+            }
+            if is_xmm_move(insn)
+                && insn.op0_kind() == OpKind::Memory
+                && insn.memory_base() == output
+                && insn.memory_index() == Register::None
+                && insn.op1_register() == xmm
+                && insn.memory_size().size() == 16
+            {
+                head = Some(insn.memory_displacement64() as usize);
+            }
+            if insn.mnemonic() == Mnemonic::Mov
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Memory
+                && insn.memory_base() == input
+                && insn.memory_index() == Register::None
+                && insn.memory_displacement64() as usize == source + 16
+                && insn.memory_size().size() == 8
+            {
+                tail_reg = Some(insn.op0_register());
+            }
+            if let Some(reg) = tail_reg
+                && insn.mnemonic() == Mnemonic::Mov
+                && insn.op0_kind() == OpKind::Memory
+                && insn.memory_base() == output
+                && insn.memory_index() == Register::None
+                && insn.op1_register() == reg
+                && insn.memory_size().size() == 8
+            {
+                tail = Some(insn.memory_displacement64() as usize);
+            }
+        }
+        if let (Some(head), Some(tail)) = (head, tail)
+            && tail == head + 16
+        {
+            found.insert(head);
+        }
+    }
+    found.pop_first().filter(|_| found.is_empty())
+}
+
+/// A 24-byte copy that addresses both sides with `lea reg, [base+offset]` before the moves.
+fn volatile_xmm(reg: Register) -> bool {
+    matches!(
+        reg,
+        Register::XMM0 | Register::XMM1 | Register::XMM2 | Register::XMM3 | Register::XMM4 | Register::XMM5
+    )
+}
+
+fn volatile_gpr(reg: Register) -> bool {
+    matches!(
+        reg,
+        Register::RAX | Register::RCX | Register::RDX | Register::R8 | Register::R9 | Register::R10 | Register::R11
+    )
+}
+
+fn copied_shared_string_lea(code: &[Instruction], input: Register, output: Register, source: usize) -> Option<usize> {
+    let mut found = BTreeSet::new();
+    for (index, lea) in code.iter().enumerate() {
+        if lea.mnemonic() != Mnemonic::Lea
+            || lea.op0_kind() != OpKind::Register
+            || lea.memory_base() != input
+            || lea.memory_index() != Register::None
+            || lea.memory_displacement64() as usize != source
+        {
+            continue;
+        }
+        let src = lea.op0_register();
+        let mut head = None;
+        let mut tail = None;
+        let mut slots: BTreeMap<i64, u8> = BTreeMap::new();
+        let mut dest_reg: Option<(Register, usize)> = None;
+        let mut head_dest = None;
+        let mut tail_dest = None;
+        let mut calls = 0u8;
+        for insn in code.iter().skip(index + 1).take(48) {
+            if insn.mnemonic() == Mnemonic::Call {
+                calls += 1;
+                if calls > 1 {
+                    break;
+                }
+                if head.is_some_and(volatile_xmm) {
+                    head = None;
+                }
+                if tail.is_some_and(volatile_gpr) {
+                    tail = None;
+                }
+                if dest_reg.is_some_and(|(reg, _)| volatile_gpr(reg)) {
+                    dest_reg = None;
+                }
+                continue;
+            }
+            let rbp = |ins: &Instruction| ins.memory_base() == Register::RBP && ins.memory_index() == Register::None;
+            let _tracked = if is_xmm_move(insn)
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Memory
+                && insn.memory_index() == Register::None
+                && insn.memory_size().size() == 16
+                && insn.memory_base() == src
+                && insn.memory_displacement64() == 0
+            {
+                head = Some(insn.op0_register());
+                true
+            } else if insn.mnemonic() == Mnemonic::Mov
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Memory
+                && insn.memory_index() == Register::None
+                && insn.memory_size().size() == 8
+                && insn.memory_base() == src
+                && insn.memory_displacement64() == 16
+            {
+                tail = Some(insn.op0_register());
+                true
+            } else if is_xmm_move(insn)
+                && insn.op0_kind() == OpKind::Memory
+                && rbp(insn)
+                && head.is_some_and(|reg| insn.op1_register() == reg)
+            {
+                slots.insert(insn.memory_displacement64() as i64, 1);
+                true
+            } else if insn.mnemonic() == Mnemonic::Mov
+                && insn.op0_kind() == OpKind::Memory
+                && rbp(insn)
+                && tail.is_some_and(|reg| insn.op1_register() == reg)
+            {
+                slots.insert(insn.memory_displacement64() as i64, 2);
+                true
+            } else if is_xmm_move(insn)
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Memory
+                && rbp(insn)
+                && slots.get(&(insn.memory_displacement64() as i64)) == Some(&1)
+            {
+                head = Some(insn.op0_register());
+                true
+            } else if insn.mnemonic() == Mnemonic::Mov
+                && insn.op0_kind() == OpKind::Register
+                && insn.op1_kind() == OpKind::Memory
+                && rbp(insn)
+                && insn.memory_size().size() == 8
+                && slots.get(&(insn.memory_displacement64() as i64)) == Some(&2)
+            {
+                tail = Some(insn.op0_register());
+                true
+            } else if insn.mnemonic() == Mnemonic::Lea
+                && insn.op0_kind() == OpKind::Register
+                && insn.memory_base() == output
+                && insn.memory_index() == Register::None
+            {
+                dest_reg = Some((insn.op0_register(), insn.memory_displacement64() as usize));
+                true
+            } else if let Some((dest, offset)) = dest_reg
+                && is_xmm_move(insn)
+                && insn.op0_kind() == OpKind::Memory
+                && insn.memory_base() == dest
+                && insn.memory_index() == Register::None
+                && insn.memory_displacement64() == 0
+                && insn.memory_size().size() == 16
+                && head.is_some_and(|reg| insn.op1_register() == reg)
+            {
+                head_dest = Some(offset);
+                true
+            } else if let Some((dest, offset)) = dest_reg
+                && insn.mnemonic() == Mnemonic::Mov
+                && insn.op0_kind() == OpKind::Memory
+                && insn.memory_base() == dest
+                && insn.memory_index() == Register::None
+                && insn.memory_displacement64() == 16
+                && insn.memory_size().size() == 8
+                && tail.is_some_and(|reg| insn.op1_register() == reg)
+            {
+                tail_dest = Some(offset);
+                true
+            } else {
+                false
+            };
+            if insn.op0_kind() == OpKind::Register {
+                let written = insn.op0_register();
+                let defined_head = head == Some(written) && is_xmm_move(insn) && insn.op1_kind() == OpKind::Memory;
+                let defined_tail =
+                    tail == Some(written) && insn.mnemonic() == Mnemonic::Mov && insn.op1_kind() == OpKind::Memory;
+                if head == Some(written) && !defined_head {
+                    head = None;
+                }
+                if tail == Some(written) && !defined_tail {
+                    tail = None;
+                }
+            }
+            if let (Some(copied_head), Some(copied_tail)) = (head_dest, tail_dest)
+                && copied_head == copied_tail
+            {
+                found.insert(copied_head);
+                break;
+            }
+        }
+    }
+    found.pop_first().filter(|_| found.is_empty())
+}
+
+fn callee_saved(reg: Register) -> bool {
+    matches!(
+        reg,
+        Register::RBX
+            | Register::RBP
+            | Register::RSI
+            | Register::RDI
+            | Register::R12
+            | Register::R13
+            | Register::R14
+            | Register::R15
+    )
+}
+
+/// The register that still holds `argument` after the prologue. Callee-saved copies win, including a
+/// reload from the stack slot where the prologue spilled the argument.
+fn saved_argument(body: &[Instruction], argument: Register) -> Register {
+    let mut slot = None;
+    let mut volatile = None;
+    for insn in body.iter().take(40) {
+        if insn.mnemonic() == Mnemonic::Mov
+            && insn.op0_kind() == OpKind::Memory
+            && insn.memory_base() == Register::RBP
+            && insn.memory_index() == Register::None
+            && insn.op1_kind() == OpKind::Register
+            && insn.op1_register() == argument
+        {
+            slot = Some(insn.memory_displacement64());
+        }
+        if insn.mnemonic() == Mnemonic::Mov && insn.op0_kind() == OpKind::Register {
+            let from_argument = insn.op1_kind() == OpKind::Register && insn.op1_register() == argument;
+            let from_slot = slot.is_some_and(|disp| {
+                insn.op1_kind() == OpKind::Memory
+                    && insn.memory_base() == Register::RBP
+                    && insn.memory_index() == Register::None
+                    && insn.memory_displacement64() == disp
+            });
+            if from_argument || from_slot {
+                let reg = insn.op0_register();
+                if callee_saved(reg) {
+                    return reg;
+                }
+                volatile = Some(reg);
+            }
+        }
+    }
+    volatile.unwrap_or(argument)
+}
+
+fn register_copied_from(code: &[Instruction], before: usize, register: Register, source: Register) -> bool {
+    if register == source {
+        return true;
+    }
+    code[..before]
+        .iter()
+        .rev()
+        .take(8)
+        .find_map(|insn| {
+            if insn.mnemonic() == Mnemonic::Call {
+                return Some(false);
+            }
+            if insn.op0_kind() != OpKind::Register || insn.op0_register() != register {
+                return None;
+            }
+            Some(
+                insn.mnemonic() == Mnemonic::Mov
+                    && insn.op1_kind() == OpKind::Register
+                    && insn.op1_register() == source,
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn copied_font_family(
+    image: &Image,
+    code: &[Instruction],
+    input: Register,
+    output: Register,
+    field: usize,
+) -> Option<usize> {
+    let mut at_field = BTreeSet::new();
+    let mut at_payload = BTreeSet::new();
+    let consider = |into: &mut BTreeSet<usize>, body: &[Instruction], input, output, source: usize| {
+        if let Some(dest) = copied_shared_string(body, input, output, source)
+            .or_else(|| copied_shared_string_lea(body, input, output, source))
+        {
+            into.insert(dest);
+        }
+    };
+    consider(&mut at_field, code, input, output, field);
+    consider(&mut at_payload, code, input, output, field + 8);
+    let [out_arg, in_arg, ..] = abi(image).0;
+    for (at, call) in code.iter().enumerate() {
+        if call.mnemonic() != Mnemonic::Call
+            || !register_copied_from(code, at, out_arg, output)
+            || !register_copied_from(code, at, in_arg, input)
+        {
+            continue;
+        }
+        let Some(body) = call_target(image, call).and_then(|entry| x64_function(image, entry)) else {
+            continue;
+        };
+        let helper_in = saved_argument(&body, in_arg);
+        let helper_out = saved_argument(&body, out_arg);
+        consider(&mut at_field, &body, helper_in, helper_out, field);
+        consider(&mut at_payload, &body, helper_in, helper_out, field + 8);
+    }
+    match (at_field.len(), at_payload.len()) {
+        (1, 0) => at_field.pop_first(),
+        (0, 1) => at_payload.pop_first(),
+        _ => None,
+    }
+}
+
 fn text_fields(
     image: &Image,
     code: &[iced_x86::Instruction],
@@ -721,6 +1065,24 @@ fn text_fields(
         }
     }
     (fields.len() == 1).then(|| *fields.first().unwrap())
+}
+
+#[test]
+#[ignore]
+fn diagnose_computed_font_family() {
+    let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+        println!("EQUICORD_TEST_PE not set, skipping");
+        return;
+    };
+    let basics = super::locate::basics(&image).expect("basics");
+    let resolver = super::surface_resolver::locate(&image, &basics).expect("resolver");
+    let layout = Layout::resolve(&image).expect("layout");
+    let fields = ComputedFields::locate(&image, resolver.refine, &layout).expect("computed fields");
+    println!(
+        "refinement font_family {:?} computed {:?}",
+        layout.font_family, fields.font_family
+    );
+    assert!(fields.font_family.is_some(), "computed font family was not copied");
 }
 
 #[test]

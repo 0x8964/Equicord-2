@@ -149,6 +149,10 @@ pub(crate) fn install_surface_styles(image: &Image) -> Result<(), String> {
     }
     let basics = BASICS.get().ok_or("GPUI builders unavailable")?;
     let sites = locate::surface_style(image, basics)?;
+    match sites.style.font_family {
+        Some(offset) => crate::log(&format!("surface classes: computed font family at {offset:#x}")),
+        None => crate::log("surface classes: font family is not copied as a 24-byte string"),
+    }
     let resolver = sites.resolver;
     let paint = locate::prepaint(image, basics.into_any).ok_or("GPUI Div prepaint unavailable")?;
     let layout = sites.request_layout.map(|(target, _)| target);
@@ -570,6 +574,12 @@ unsafe extern "C-unwind" fn resolve_style(
     if result != out || out.is_null() || inter.is_null() {
         return result;
     }
+    // Theme fonts apply even when no surface-class plugin is active. The write is a no-op
+    // until a family is published, and registration runs once when a download is waiting.
+    if let Some(offset) = SURFACE_STYLE.get().and_then(|sites| sites.style.font_family) {
+        crate::patches::font_loader::apply_computed_font(out, offset);
+    }
+    crate::patches::font_loader::flush_pending_fonts();
     let surfaces_active = crate::plugin_api::surface_classes::active();
     if !surfaces_active {
         return result;
