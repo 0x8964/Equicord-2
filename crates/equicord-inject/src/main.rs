@@ -146,8 +146,7 @@ fn fail(message: impl std::fmt::Display) -> ! {
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-#[path = "../../equicord-loader/src/patches/repatch/packaging.rs"]
-mod packaging;
+use equicord_repatch::packaging;
 
 #[cfg(any(target_os = "macos", test))]
 mod bundle;
@@ -176,8 +175,7 @@ fn main() {
 }
 
 #[cfg(windows)]
-#[path = "../../equicord-loader/src/patches/repatch/load_config.rs"]
-mod load_config;
+use equicord_repatch::load_config;
 
 #[cfg(windows)]
 use load_config::{DependentFlags, FileOffset, SavedFlags};
@@ -321,14 +319,13 @@ fn phoenix_exe(app: &std::path::Path) -> Result<std::path::PathBuf, SetupError> 
 }
 
 #[cfg(windows)]
-impl SavedFlags {
-    fn same_place(&self, now: &load_config::LoadFlags) -> bool {
-        self.offset == now.offset && self.build.is_none_or(|build| build == now.build)
-    }
+fn same_place(saved: &SavedFlags, now: &load_config::LoadFlags) -> bool {
+    saved.offset == now.offset && saved.build.is_none_or(|build| build == now.build)
+}
 
-    fn was_patched_into(&self, now: &load_config::LoadFlags) -> bool {
-        self.same_place(now) && !self.value.allows_app_dir() && now.value == self.value.with_app_dir()
-    }
+#[cfg(windows)]
+fn was_patched_into(saved: &SavedFlags, now: &load_config::LoadFlags) -> bool {
+    same_place(saved, now) && !saved.value.allows_app_dir() && now.value == saved.value.with_app_dir()
 }
 
 #[cfg(windows)]
@@ -408,12 +405,12 @@ fn uninstall(app: &std::path::Path) -> Result<Option<Uninstalled>, SetupError> {
     remove_if_present(&app.join("version.dll"), "version.dll")?;
     let outcome = if let Some(saved) = saved {
         match load_config::load_flags(&exe) {
-            Some(now) if saved.was_patched_into(&now) => {
+            Some(now) if was_patched_into(&saved, &now) => {
                 write_flags(&exe, &mut patching, now.offset, saved.value)?;
                 Some(Uninstalled::Restored(saved.value))
             }
             Some(now) if (now.offset, now.value) == (saved.offset, saved.value) => None,
-            Some(now) if saved.same_place(&now) => Some(Uninstalled::OtherFlags { exe, flags: now.value }),
+            Some(now) if same_place(&saved, &now) => Some(Uninstalled::OtherFlags { exe, flags: now.value }),
             Some(_) => Some(Uninstalled::OtherBuild { exe }),
             None => return Err(SetupError::LoadFlagsNotFound(exe)),
         }

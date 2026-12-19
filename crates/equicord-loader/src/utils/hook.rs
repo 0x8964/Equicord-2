@@ -162,7 +162,8 @@ impl Hook {
         let rel = i32::try_from((stub as i64).wrapping_sub(target as i64 + 5)).ok();
         let patch_len = if rel.is_some() { 5 } else { JMP_LEN };
 
-        let head = std::slice::from_raw_parts(target as *const u8, 32);
+        // SAFETY: install's caller guarantees the target and following bytes are readable.
+        let head = unsafe { std::slice::from_raw_parts(target as *const u8, 32) };
         let mut decoder = Decoder::with_ip(64, head, target as u64, DecoderOptions::NONE);
         let mut instrs = Vec::new();
         let mut taken = 0usize;
@@ -185,7 +186,8 @@ impl Hook {
             }
         }
 
-        let body = std::slice::from_raw_parts((target + taken) as *const u8, SCAN_LEN);
+        // SAFETY: install's caller guarantees the target and following bytes are readable.
+        let body = unsafe { std::slice::from_raw_parts((target + taken) as *const u8, SCAN_LEN) };
         let into_patch = Decoder::with_ip(64, body, (target + taken) as u64, DecoderOptions::NONE)
             .into_iter()
             .take_while(|insn| !insn.is_invalid() && insn.mnemonic() != Mnemonic::Int3)
@@ -205,7 +207,12 @@ impl Hook {
         if moved.len() > TRAMPOLINE_CAP - JMP_LEN {
             return Err("trampoline larger than reserved".to_owned());
         }
-        if !sys::write_code(trampoline, &moved) || !sys::write_code(stub, &abs_jmp(detour)) {
+        // SAFETY: both addresses are allocations made for this trampoline.
+        if !unsafe { sys::write_code(trampoline, &moved) } {
+            return Err("could not write trampoline".to_owned());
+        }
+        // SAFETY: stub is the writable executable tail reserved for the detour jump.
+        if !unsafe { sys::write_code(stub, &abs_jmp(detour)) } {
             return Err("could not write trampoline".to_owned());
         }
 
@@ -216,7 +223,8 @@ impl Hook {
         };
         patch.resize(taken, 0x90);
         let before = slot.swap(trampoline, Ordering::Release);
-        if !sys::write_code(target, &patch) {
+        // SAFETY: the target entry was validated and its original bytes are saved in `stolen`.
+        if !unsafe { sys::write_code(target, &patch) } {
             slot.store(before, Ordering::Release);
             return Err(format!("could not patch entry at {target:#x}"));
         }
@@ -244,7 +252,8 @@ impl Hook {
         // functions near a segment end or small allocations cannot fault.
         let page_end = (target & !0x3fff) + 0x4000;
         let max_words = ((page_end - target) / 4).clamp(PATCH_WORDS, PATCH_WORDS + SCAN_WORDS);
-        let head = std::slice::from_raw_parts(target as *const u32, max_words);
+        // SAFETY: install's caller guarantees the target and scanned code are readable.
+        let head = unsafe { std::slice::from_raw_parts(target as *const u32, max_words) };
         let end = target + PATCH_WORDS * 4;
         if let Some(site) = aarch64::branch_into(&head[PATCH_WORDS..], end as u64, target as u64, end as u64) {
             return Err(format!("branch at {site:#x} targets the patched entry"));
@@ -260,17 +269,20 @@ impl Hook {
         if trampoline == 0 {
             return Err("trampoline allocation failed".to_owned());
         }
-        if !sys::write_code(trampoline, &moved) {
+        // SAFETY: trampoline is a fresh executable allocation.
+        if !unsafe { sys::write_code(trampoline, &moved) } {
             return Err("could not write trampoline".to_owned());
         }
 
-        let stolen = std::slice::from_raw_parts(target as *const u8, end - target).to_vec();
+        // SAFETY: install's caller guarantees the target entry is readable.
+        let stolen = unsafe { std::slice::from_raw_parts(target as *const u8, end - target) }.to_vec();
         let patch: Vec<u8> = aarch64::abs_jmp(detour as u64)
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect();
         let before = slot.swap(trampoline, Ordering::Release);
-        if !sys::write_code(target, &patch) {
+        // SAFETY: the target entry was validated and its original bytes are saved in `stolen`.
+        if !unsafe { sys::write_code(target, &patch) } {
             slot.store(before, Ordering::Release);
             return Err(format!("could not patch entry at {target:#x}"));
         }
@@ -289,10 +301,18 @@ impl Hook {
     pub unsafe fn install_all(hooks: &[(usize, usize, &AtomicUsize)]) -> Result<(), (usize, String)> {
         let mut installed: Vec<Hook> = Vec::new();
         for (position, &(target, detour, slot)) in hooks.iter().enumerate() {
-            match Hook::install(target, detour, slot) {
+            // SAFETY: install_all's caller guarantees every target and detour meets install's contract.
+            match unsafe { Hook::install(target, detour, slot) } {
                 Ok(hook) => installed.push(hook),
                 Err(err) => {
-                    let kept = installed.iter().rev().filter(|hook| !hook.remove()).count();
+                    let kept = installed
+                        .iter()
+                        .rev()
+                        .filter(|hook| {
+                            // SAFETY: install_all's caller guarantees no thread is executing in these prologues.
+                            !unsafe { hook.remove() }
+                        })
+                        .count();
                     let earlier = if kept == 0 {
                         "the earlier ones were removed".to_owned()
                     } else {
@@ -314,7 +334,8 @@ impl Hook {
     /// No thread may be executing inside the overwritten prologue.
     #[must_use]
     pub unsafe fn remove(&self) -> bool {
-        sys::write_code(self.target, &self.stolen)
+        // SAFETY: remove's caller guarantees no thread is executing in the overwritten prologue.
+        unsafe { sys::write_code(self.target, &self.stolen) }
     }
 }
 

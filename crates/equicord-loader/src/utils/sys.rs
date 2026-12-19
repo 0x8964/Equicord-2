@@ -51,15 +51,21 @@ mod imp {
     #[must_use]
     pub unsafe fn write_code(addr: usize, bytes: &[u8]) -> bool {
         let mut old = 0u32;
-        if VirtualProtect(addr as *const c_void, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+        // SAFETY: write_code's caller guarantees the address range is mapped code.
+        if unsafe { VirtualProtect(addr as *const c_void, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
             return false;
         }
         crate::utils::image::with_literal_write(addr, bytes.len(), || {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+            // SAFETY: write_code's caller guarantees the destination range; source and destination do not overlap.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len()) };
         });
         let mut ignored = 0u32;
-        VirtualProtect(addr as *const c_void, bytes.len(), old, &mut ignored);
-        FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, bytes.len());
+        // SAFETY: this restores the protection returned by the first VirtualProtect call.
+        unsafe { VirtualProtect(addr as *const c_void, bytes.len(), old, &mut ignored) };
+        // SAFETY: the current process and mapped address range are valid for cache flushing.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: the current process and mapped address range are valid for cache flushing.
+        unsafe { FlushInstructionCache(process, addr as *const c_void, bytes.len()) };
         true
     }
 }
@@ -144,22 +150,27 @@ mod imp {
             return;
         }
         let ctr: u64;
-        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+        // SAFETY: reading CTR_EL0 is valid in userspace on supported AArch64 systems.
+        unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
         let dmin = 4usize << ((ctr >> 16) & 0xf);
         let imin = 4usize << (ctr & 0xf);
         let end = addr.saturating_add(len);
         let mut p = addr & !(dmin - 1);
         while p < end {
-            core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack, preserves_flags));
+            // SAFETY: p is aligned to the data-cache line size and lies in the written range.
+            unsafe { core::arch::asm!("dc cvau, {}", in(reg) p, options(nostack, preserves_flags)) };
             p += dmin;
         }
-        core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+        // SAFETY: orders the preceding data-cache maintenance operations.
+        unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
         let mut p = addr & !(imin - 1);
         while p < end {
-            core::arch::asm!("ic ivau, {}", in(reg) p, options(nostack, preserves_flags));
+            // SAFETY: p is aligned to the instruction-cache line size and lies in the written range.
+            unsafe { core::arch::asm!("ic ivau, {}", in(reg) p, options(nostack, preserves_flags)) };
             p += imin;
         }
-        core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
+        // SAFETY: completes instruction-cache maintenance before execution continues.
+        unsafe { core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -437,13 +448,19 @@ mod imp {
             return false;
         };
         let len = (end - start).div_ceil(page) * page;
-        if mprotect(start as *mut c_void, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+        // SAFETY: write_code's caller guarantees the address range is mapped code.
+        if unsafe { mprotect(start as *mut c_void, len, PROT_READ | PROT_WRITE | PROT_EXEC) } != 0 {
             return false;
         }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+        // SAFETY: write_code's caller guarantees the destination range; source and destination do not overlap.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len()) };
         #[cfg(target_arch = "aarch64")]
-        flush_icache(addr, bytes.len());
-        mprotect(start as *mut c_void, len, PROT_READ | PROT_EXEC) == 0
+        // SAFETY: the written range is mapped code.
+        unsafe {
+            flush_icache(addr, bytes.len());
+        }
+        // SAFETY: this restores executable protection on the mapped code range.
+        unsafe { mprotect(start as *mut c_void, len, PROT_READ | PROT_EXEC) == 0 }
     }
 
     // No W+X outside MAP_JIT: VM_PROT_COPY maps a private RW copy, executable again after the restore.
@@ -467,19 +484,28 @@ mod imp {
             .iter()
             .any(|&(lo, hi)| lo <= addr && end <= hi);
         let ok = if jit {
-            pthread_jit_write_protect_np(0);
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
-            pthread_jit_write_protect_np(1);
+            // SAFETY: toggles write protection for the current thread's JIT writes.
+            unsafe { pthread_jit_write_protect_np(0) };
+            // SAFETY: write_code's caller guarantees the destination range; source and destination do not overlap.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len()) };
+            // SAFETY: restores write protection for the current thread's JIT writes.
+            unsafe { pthread_jit_write_protect_np(1) };
             true
         } else {
-            let (task, len) = (mach_task_self_, bytes.len() as u64);
-            if mach_vm_protect(task, addr as u64, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != 0 {
+            // SAFETY: mach_task_self_ is the current process's task port.
+            let task = unsafe { mach_task_self_ };
+            let len = bytes.len() as u64;
+            // SAFETY: write_code's caller guarantees the address range is mapped code.
+            if unsafe { mach_vm_protect(task, addr as u64, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) } != 0 {
                 return false;
             }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
-            mach_vm_protect(task, addr as u64, len, 0, VM_PROT_READ | VM_PROT_EXECUTE) == 0
+            // SAFETY: write_code's caller guarantees the destination range; source and destination do not overlap.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len()) };
+            // SAFETY: restores executable protection on the mapped code range.
+            unsafe { mach_vm_protect(task, addr as u64, len, 0, VM_PROT_READ | VM_PROT_EXECUTE) == 0 }
         };
-        sys_icache_invalidate(addr as *mut c_void, bytes.len());
+        // SAFETY: addr is a valid mapped range per write_code's caller.
+        unsafe { sys_icache_invalidate(addr as *mut c_void, bytes.len()) };
         ok
     }
 }

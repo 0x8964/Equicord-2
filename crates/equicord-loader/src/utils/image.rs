@@ -2426,7 +2426,8 @@ impl Image {
     ///
     /// `addr..addr + bytes.len()` must be this image's code and stay valid code.
     pub unsafe fn write(&self, addr: usize, bytes: &[u8]) -> bool {
-        sys::write_code(addr, bytes)
+        // SAFETY: guaranteed by this method's caller.
+        unsafe { sys::write_code(addr, bytes) }
     }
 }
 

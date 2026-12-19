@@ -116,6 +116,7 @@ dependencies = [
 name = "equicord-inject"
 version = "0.1.0"
 dependencies = [
+ "equicord-repatch",
  "serde_json",
 ]
 
@@ -124,6 +125,7 @@ name = "equicord-loader"
 version = "0.1.0"
 dependencies = [
  "cssparser",
+ "equicord-repatch",
  "getrandom",
  "iced-x86",
  "memchr",
@@ -132,6 +134,13 @@ dependencies = [
  "serde_json",
  "sha2",
  "tiny_http",
+]
+
+[[package]]
+name = "equicord-repatch"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

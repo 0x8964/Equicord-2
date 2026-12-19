@@ -11,10 +11,10 @@ use crate::log;
 #[cfg(target_os = "linux")]
 mod elf;
 #[cfg(windows)]
-pub mod load_config;
+pub use equicord_repatch::load_config;
 #[cfg(target_os = "macos")]
 mod macho;
-pub mod packaging;
+pub use equicord_repatch::packaging;
 #[cfg(windows)]
 mod pe;
 

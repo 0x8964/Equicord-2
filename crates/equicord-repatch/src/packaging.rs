@@ -1,5 +1,5 @@
 // The discord-packaging.json at the root of a Phoenix build names its executable in
-// runtime_executable, relative to that root. Shared with equicord-inject by #[path].
+// runtime_executable, relative to that root.
 
 use std::fmt;
 use std::io::Read;

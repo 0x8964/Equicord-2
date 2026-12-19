@@ -1,6 +1,5 @@
 // DependentLoadFlags in the load config of a PE32+ exe, which Windows reads to decide where the
-// exe's DLL imports may load from, and the record kept to put it back. Shared with
-// equicord-inject by #[path].
+// exe's DLL imports may load from, and the record kept to put it back.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -32,7 +31,6 @@ impl DependentFlags {
         DependentFlags(self.0 | APP_DIR)
     }
 
-    #[allow(dead_code, reason = "only the loader's krisp patch clears the bit")]
     pub fn without_app_dir(self) -> DependentFlags {
         DependentFlags(self.0 & !APP_DIR)
     }
@@ -58,7 +56,6 @@ pub struct SavedFlags {
 }
 
 impl SavedFlags {
-    #[allow(dead_code, reason = "only equicord-inject reads the record back")]
     pub fn parse(text: &str) -> Option<SavedFlags> {
         let mut fields = text.split_whitespace();
         let (offset, value) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
@@ -131,7 +128,7 @@ fn locate(headers: &[u8]) -> Option<(FileOffset, BuildStamp)> {
     None
 }
 
-#[cfg(test)]
+// Public so the loader and equicord-inject can build a fixture exe in their tests.
 pub mod tests {
     use super::*;
 

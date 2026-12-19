@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/equicord-inject",
     "crates/equicord-loader",
+    "crates/equicord-repatch",
 ]
 
 [workspace.package]

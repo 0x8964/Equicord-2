@@ -43,16 +43,52 @@ const TRACK_ARGUMENTS: usize = 13;
 // Vec at +0, the other variants store 1 << 63 | variant there. An entry is 0x68 bytes:
 // the key String, the Value at +0x18, then the hash.
 unsafe fn property<'a>(value: *const u64, key: &[u8]) -> Option<&'a [u8]> {
-    if (*value as i64) < 0 {
+    // SAFETY: callers pass a live Value pointer.
+    if (unsafe { *value } as i64) < 0 {
         return None;
     }
-    let text = |ptr: u64, len: u64| std::slice::from_raw_parts(ptr as *const u8, len as usize);
-    let (entries, len) = (*value.add(1) as *const u64, *value.add(2) as usize);
+    let text = |ptr: u64, len: u64| {
+        // SAFETY: the pointers and lengths are fields of the live Value or its entries.
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, len as usize) }
+    };
+    // SAFETY: a live object Value has at least three metadata words.
+    let entries_ptr = unsafe { value.add(1) };
+    // SAFETY: entries_ptr points to the object entries pointer.
+    let entries = unsafe { *entries_ptr } as *const u64;
+    // SAFETY: a live object Value has at least three metadata words.
+    let len_ptr = unsafe { value.add(2) };
+    // SAFETY: len_ptr points to the object entries length.
+    let len = unsafe { *len_ptr } as usize;
     let entry = (0..len)
-        .map(|i| entries.add(i * 13))
-        .find(|&entry| text(*entry.add(1), *entry.add(2)) == key)?;
-    let value = entry.add(3);
-    (*value == 1 << 63 | 3).then(|| text(*value.add(2), *value.add(3)))
+        .map(|i| {
+            // SAFETY: the object entries allocation contains `len` 13-word entries.
+            unsafe { entries.add(i * 13) }
+        })
+        .find(|&entry| {
+            // SAFETY: each entry has the documented key pointer and length fields.
+            let key_ptr = unsafe { entry.add(1) };
+            // SAFETY: key_ptr points to the key string pointer field.
+            let key_data = unsafe { *key_ptr };
+            // SAFETY: each entry has the documented key pointer and length fields.
+            let key_len_ptr = unsafe { entry.add(2) };
+            // SAFETY: key_len_ptr points to the key string length field.
+            let key_len = unsafe { *key_len_ptr };
+            text(key_data, key_len) == key
+        })?;
+    // SAFETY: each entry has a Value at word offset three.
+    let value = unsafe { entry.add(3) };
+    // SAFETY: value points to the entry's Value tag.
+    (unsafe { *value } == 1 << 63 | 3).then(|| {
+        // SAFETY: the string fields are present for the matching string Value.
+        let data_ptr = unsafe { value.add(2) };
+        // SAFETY: data_ptr points to the string data pointer field.
+        let data = unsafe { *data_ptr };
+        // SAFETY: the string fields are present for the matching string Value.
+        let len_ptr = unsafe { value.add(3) };
+        // SAFETY: len_ptr points to the string length field.
+        let len = unsafe { *len_ptr };
+        text(data, len)
+    })
 }
 
 fn blocked(name: &[u8], properties: Option<*const u64>) -> bool {
