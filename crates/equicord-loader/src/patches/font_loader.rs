@@ -1016,8 +1016,8 @@ extern "C-unwind" fn resolve_font_detour(text_system: *const c_void, font: *mut 
     result
 }
 
-fn font_loader_enabled(enable: Option<&std::ffi::OsStr>, disable: Option<&std::ffi::OsStr>) -> bool {
-    disable != Some(std::ffi::OsStr::new("1")) && enable == Some(std::ffi::OsStr::new("1"))
+fn font_loader_enabled(disable: Option<&std::ffi::OsStr>) -> bool {
+    disable != Some(std::ffi::OsStr::new("1"))
 }
 
 fn run_if_enabled(enabled: bool, disabled_status: &str, install: impl FnOnce() -> String) -> String {
@@ -1033,18 +1033,10 @@ impl Drop for InstallAttempt {
 }
 
 pub fn install(image: &Image) -> String {
-    const DEFAULT_DISABLED: &str =
-        "FontLoader: native hook disabled by default; set EQUICORD_ENABLE_FONT_LOADER=1 to opt in";
     const EXPLICITLY_DISABLED: &str = "FontLoader: hook disabled by EQUICORD_DISABLE_FONT_LOADER=1";
-    let enable = std::env::var_os("EQUICORD_ENABLE_FONT_LOADER");
     let disable = std::env::var_os("EQUICORD_DISABLE_FONT_LOADER");
-    let enabled = font_loader_enabled(enable.as_deref(), disable.as_deref());
-    let disabled_status = if disable.as_deref() == Some(std::ffi::OsStr::new("1")) {
-        EXPLICITLY_DISABLED
-    } else {
-        DEFAULT_DISABLED
-    };
-    let hook = run_if_enabled(enabled, disabled_status, || {
+    let enabled = font_loader_enabled(disable.as_deref());
+    let hook = run_if_enabled(enabled, EXPLICITLY_DISABLED, || {
         if INSTALLED.load(Ordering::Acquire) {
             return "FontLoader: hook already installed".to_owned();
         }
@@ -1436,22 +1428,21 @@ mod tests {
     #[test]
     fn disabling_font_loader_does_not_run_hook_installation() {
         let called = std::cell::Cell::new(false);
-        let status = run_if_enabled(false, "disabled by default", || {
+        let status = run_if_enabled(false, "disabled by setting", || {
             called.set(true);
             "hook installed".to_owned()
         });
-        assert_eq!(status, "disabled by default");
+        assert_eq!(status, "disabled by setting");
         assert!(!called.get());
     }
 
     #[test]
-    fn font_loader_is_opt_in_and_explicit_disable_takes_precedence() {
+    fn font_loader_is_enabled_by_default_and_explicit_disable_takes_precedence() {
         use std::ffi::OsStr;
 
-        assert!(!font_loader_enabled(None, None));
-        assert!(font_loader_enabled(Some(OsStr::new("1")), None));
-        assert!(!font_loader_enabled(Some(OsStr::new("1")), Some(OsStr::new("1"))));
-        assert!(!font_loader_enabled(Some(OsStr::new("true")), None));
+        assert!(font_loader_enabled(None));
+        assert!(!font_loader_enabled(Some(OsStr::new("1"))));
+        assert!(font_loader_enabled(Some(OsStr::new("true"))));
     }
 
     #[test]
@@ -1510,7 +1501,7 @@ mod tests {
     #[test]
     fn theme_font_sync_does_not_require_the_resolve_hook() {
         use std::ffi::OsStr;
-        assert!(!font_loader_enabled(None, None));
+        assert!(font_loader_enabled(None));
         assert!(theme_font_sync_enabled(None));
         assert!(!theme_font_sync_enabled(Some(OsStr::new("1"))));
     }
