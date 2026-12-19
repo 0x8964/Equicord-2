@@ -2,7 +2,9 @@ import { addContextMenuItem } from "@api/ContextMenu";
 import { RestAPI } from "@api/RestAPI";
 import { ChannelStore, VoiceStateStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
+import { log } from "@utils/Logger";
 import { openModal } from "@utils/modal";
+import { showToast } from "@utils/native";
 import definePlugin from "@utils/types";
 
 interface TrackedStream {
@@ -62,12 +64,18 @@ async function openStreamPreview(userId: string): Promise<void> {
             query: { version: Date.now() },
         });
         const previewUrl = res.body?.url;
-        if (!previewUrl) return;
+        if (typeof previewUrl !== "string" || !previewUrl) {
+            showToast?.("Discord did not provide a preview for this stream.", "warning");
+            return;
+        }
         openModal({
             size: "lg",
             body: { type: "image", src: previewUrl, size: 640, radius: 0 },
         });
-    } catch { }
+    } catch (error) {
+        log.error("Failed to load stream preview:", error);
+        showToast?.("Could not load the stream preview. Try again later.", "danger");
+    }
 }
 
 function streamOwner(event: { userId?: string; channelId?: string; }): string | undefined {

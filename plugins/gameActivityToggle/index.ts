@@ -4,8 +4,11 @@ import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings, Settings } from "@api/Settings";
 import * as Storage from "@api/Storage";
 import { PresenceStore } from "@api/Stores";
+import { getUserSetting, onUserSettingsChange, updateUserSettings } from "@api/UserSettings";
 import { addUserAreaButton, openUserAreaButtonMenu, updateUserAreaButton } from "@api/UserArea";
 import { Devs } from "@utils/constants";
+import { log } from "@utils/Logger";
+import { showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const STORAGE_KEY = "showCurrentGame";
@@ -32,6 +35,7 @@ const settings = definePluginSettings({
 
 let started = false;
 let removeSlot: (() => void) | undefined;
+let removeSettingsListener: (() => void) | undefined;
 let showGameActivity = true;
 let lastPresence: Record<string, any> | undefined;
 let injectedPresence: string | undefined;
@@ -104,12 +108,20 @@ async function openSpotifyMenu(): Promise<void> {
     if (started && removeSlot && spotifyAccounts.length) currentSlot().openMenu(BUTTON_ID, spotifyMenu);
 }
 
-function setGameActivity(enabled: boolean) {
+function applyGameActivity(enabled: boolean) {
     if (showGameActivity === enabled) return;
     showGameActivity = enabled;
     Storage.set(STORAGE_KEY, enabled);
     applyPresence();
     refreshButton();
+}
+
+function setGameActivity(enabled: boolean) {
+    applyGameActivity(enabled);
+    void updateUserSettings({ show_current_game: enabled }).catch(error => {
+        log.error("Failed to sync show_current_game:", error);
+        showToast?.("Could not save your game activity setting. It may reset after restarting Discord.", "danger");
+    });
 }
 
 function registerButton() {
@@ -143,7 +155,17 @@ definePlugin({
 
     start() {
         started = true;
-        showGameActivity = Storage.get<boolean>(STORAGE_KEY, true);
+        const storedSetting = Storage.get<boolean>(STORAGE_KEY, true);
+        const savedSetting = getUserSetting<unknown>("show_current_game");
+        showGameActivity = typeof savedSetting === "boolean"
+            ? savedSetting
+            : storedSetting;
+        if (storedSetting !== showGameActivity) Storage.set(STORAGE_KEY, showGameActivity);
+        removeSettingsListener = onUserSettingsChange(data => {
+            if (typeof data?.show_current_game === "boolean") {
+                applyGameActivity(data.show_current_game);
+            }
+        });
         registerButton();
         void loadSpotifyAccounts();
         if (!showGameActivity) applyPresence();
@@ -151,11 +173,13 @@ definePlugin({
 
     stop() {
         started = false;
+        removeSettingsListener?.();
+        removeSettingsListener = undefined;
         removeSlot?.();
         removeSlot = undefined;
         if (!showGameActivity) {
-            showGameActivity = true;
             applyPresence();
+            showGameActivity = true;
         }
         lastPresence = undefined;
         injectedPresence = undefined;

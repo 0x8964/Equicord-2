@@ -8,9 +8,9 @@ How the plugins and plugin APIs here compare with Equicord for the web client. C
 
 ## APIs
 
-7 at parity, 16 partial, 5 not ported. Gaps that need React, JSX, a DOM or Electron are left out. Notes for the APIs in the [plugin API README](../crates/equicord-loader/src/plugin_api/README.md) come from it.
+8 at parity, 16 partial, 4 not ported. Gaps that need React, JSX, a DOM or Electron are left out. Notes for the APIs in the [plugin API README](../crates/equicord-loader/src/plugin_api/README.md) come from it.
 
-At parity: DataStore, HeaderBar, MemberListDecorators, MessageUpdater, Notices, PluginManager, Settings.
+At parity: DataStore, HeaderBar, MemberListDecorators, MessageUpdater, Notices, PluginManager, Settings, UserSettings.
 
 | Partial | Missing |
 | --- | --- |
@@ -31,7 +31,7 @@ At parity: DataStore, HeaderBar, MemberListDecorators, MessageUpdater, Notices, 
 | Themes | popout windows should get theme CSS through the shared hooks, not checked live |
 | UserArea | README Needs Tested: orangeGlow; removeButtonTooltips on Linux and macOS |
 
-Not ported: MessageEvents, ProfileCollections, Styles, UserSettingDefinitions, UserSettings. MessageEvents, Styles and UserSettings still have a reduced module in `plugins/shared/api` that plugins use, so a plugin built on one can be at parity.
+Not ported: MessageEvents, ProfileCollections, Styles, UserSettingDefinitions. MessageEvents, Styles and UserSettings still have a reduced module in `plugins/shared/api` that plugins use, so a plugin built on one can be at parity.
 
 ## Plugins
 
@@ -92,7 +92,7 @@ advancedPermissions, altKrispSwitch, alwaysExpandProfiles, alwaysExpandRoles, an
 | findReply | no bottom bar navigator to step between replies, several replies are listed in a dialog instead; hideButtonIfNoReply only knows the cached last 50 messages of a channel, so older messages always show the button |
 | fixImagesQuality | only rewrites proxy URLs in live MESSAGE_CREATE/UPDATE, not history loaded over REST; image modal original resolution not handled; freeze (animated=false) when unfocused not kept; unclear whether Phoenix keeps the rewritten URL or re-adds its own size params |
 | followVoiceUser | moves by sending raw gateway op 4 instead of Phoenix voice channel selection, unclear whether Phoenix actually connects audio in the new channel (docs/plugin-api-needs.md marks it untested) |
-| gameActivityToggle | does not change the synced showCurrentGame user setting, only filters game activities from this client presence, so other clients and the Discord setting are unaffected |
+| gameActivityToggle | now reads, updates and follows `show_current_game` through the user-settings API; persistence and cross-client behavior still need live confirmation |
 | ghosted | ghost icon is a nickname icon on the author instead of on the DM list entry and never shows for group DMs; ghosted users list is a text confirm dialog with only Clear All, no per DM clear button or click to open the DM |
 | githubRepos | profile section is a generic button shown for every user instead of a repo preview with language icons; no GitHub profile tab |
 | globalBadges | badges are built without description so they have no tooltip and no Copy Badge Name item; Join server button opens an external link instead of the invite modal; no CSP allow host notice |

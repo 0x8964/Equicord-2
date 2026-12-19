@@ -6,10 +6,6 @@ Covers the 120 upstream plugins that have no webpack patches. Their ports match 
 
 | API | Plugins | What they use |
 | --- | --- | --- |
-| UserSettings | autoDndWhilePlaying, statusWhileActive, commandPalette | `status.status` |
-| | gameActivityToggle | `status.showCurrentGame` |
-| | profileSets | `status.customStatus` |
-| | inRole | `appearance.developerMode` |
 | MessageEvents | writeUpperCase, talkInReverse, ingtoninator, iRememberYou, polishWording, clearURLs | pre-send listener |
 | | messageClickActions | `onMessageClick` |
 | Styles | clientTheme, fontLoader | `managedStyleRootNode` |

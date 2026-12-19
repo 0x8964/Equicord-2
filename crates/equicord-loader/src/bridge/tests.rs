@@ -6357,7 +6357,13 @@ fn batch5_presence_and_rpc_plugins_intercept_and_send_outbound_frames() {
     rig.disable("CustomIdle");
 
     // 4. GameActivityToggle: registers user_area extension and strips game activity when toggled off
+    let rest = rig.record_rest();
+    crate::api::state::ingest(
+        "READY",
+        &json!({ "user_settings": { "show_current_game": true } }).to_string(),
+    );
     rig.builtin("GameActivityToggle");
+    rig.pump();
     let slots = crate::plugin_api::extensions::list(Some("user_area"), None);
     assert!(
         slots
@@ -6367,6 +6373,14 @@ fn batch5_presence_and_rpc_plugins_intercept_and_send_outbound_frames() {
             .any(|e| e["id"] == "game-activity-toggle")
     );
     rig.click("user_area", "GameActivityToggle", "game-activity-toggle", json!({}));
+    assert!(
+        rest.lock().unwrap().iter().any(|request| {
+            request["method"] == "PATCH"
+                && request["path"] == "/users/@me/settings"
+                && request["body"]["show_current_game"] == false
+        }),
+        "toggling game activity should update the synced user setting"
+    );
     let _ = crate::api::gateway::drain_queued_sends();
     let Some(Verdict::Replace(stripped)) = rig.before("equicord:out:PRESENCE_UPDATE", &mixed) else {
         panic!("GameActivityToggle off should strip type 0 activity");
@@ -6378,6 +6392,16 @@ fn batch5_presence_and_rpc_plugins_intercept_and_send_outbound_frames() {
             .len(),
         1
     );
+    crate::api::state::ingest("USER_SETTINGS_UPDATE", r#"{"show_current_game":true}"#);
+    rig.after("USER_SETTINGS_UPDATE", r#"{"show_current_game":true}"#);
+    let restored = match rig.before("equicord:out:PRESENCE_UPDATE", &mixed) {
+        Some(Verdict::Replace(data)) => serde_json::from_str::<Value>(&data).unwrap()["d"]["activities"]
+            .as_array()
+            .is_some_and(|activities| activities.iter().any(|activity| activity["type"] == 0)),
+        Some(Verdict::Pass) | None => true,
+        Some(Verdict::Drop) => false,
+    };
+    assert!(restored, "an updated user setting should restore game activity");
     rig.disable("GameActivityToggle");
     crate::api::state::reset();
 }
@@ -7251,7 +7275,17 @@ fn batch8_content_warning_ghosted_drafts_and_collections_plugins() {
 fn batch8_tools_palette_themes_search_and_media_plugins() {
     let mut rig = Rig::new();
     crate::api::state::reset();
-    let _rest = rig.record_rest();
+    let rest = Arc::new(Mutex::new(Vec::new()));
+    let recorded = rest.clone();
+    crate::api::rest::set_test_mock(Some(move |request: &Value| {
+        recorded.lock().unwrap().push(request.clone());
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            text: r#"{"url":"https://cdn.discordapp.com/stream-preview.png"}"#.to_owned(),
+            bytes: Vec::new(),
+        })
+    }));
 
     crate::api::state::ingest("READY", &json!({
         "user": { "id": "100", "username": "me" },
@@ -7284,6 +7318,38 @@ fn batch8_tools_palette_themes_search_and_media_plugins() {
         rig.builtin(p);
     }
     rig.pump();
+
+    rig.after("STREAM_CREATE", r#"{"stream_key":"guild:g1:vc1:200"}"#);
+    rig.pump();
+    let stream_menu = rig.open_menu(
+        "user-context",
+        json!({ "userId": "200" }),
+        json!([{
+            "owner": "BiggerStreamPreview",
+            "target": "user-context",
+            "id": "view-stream-preview"
+        }]),
+    );
+    assert_eq!(
+        stream_menu["answers"]["BiggerStreamPreview"]["view-stream-preview"],
+        json!({})
+    );
+    rig.click(
+        "context_menu",
+        "BiggerStreamPreview",
+        "view-stream-preview",
+        json!({ "target": "user-context", "userId": "200" }),
+    );
+    let requests = rest.lock().unwrap();
+    assert!(
+        requests.iter().any(|request| {
+            request["method"] == "GET"
+                && request["path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with("/streams/") && path.contains("/preview?"))
+        }),
+        "the stream preview action should request the active stream preview: {requests:?}"
+    );
 
     assert_valid_ui_node(
         &rig.render_ui("CommandPalette", "hotkey").unwrap(),
