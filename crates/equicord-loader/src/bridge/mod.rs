@@ -349,6 +349,15 @@ static DROPS_REPORTED: Mutex<Option<Instant>> = Mutex::new(None);
 const DROPS_REPORTED_EVERY: Duration = Duration::from_secs(10);
 
 fn send_after(event: &str, data: &str) -> bool {
+    // A second keydown interceptor must not overtake the previous key or modifier release.
+    let enqueue = match event {
+        "equicord:keydown" | "equicord:keyup" | "equicord:modifiers" => send_priority,
+        _ => send,
+    };
+    queue_after(event, data, enqueue)
+}
+
+fn queue_after(event: &str, data: &str, enqueue: fn(Task) -> bool) -> bool {
     if AFTER_QUEUED
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |waiting| {
             (waiting < AFTER_QUEUE).then_some(waiting + 1)
@@ -358,7 +367,7 @@ fn send_after(event: &str, data: &str) -> bool {
         AFTER_DROPPED.fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    if send(Task::After {
+    if enqueue(Task::After {
         event: event.to_owned(),
         data: data.to_owned(),
     }) {
@@ -417,10 +426,7 @@ pub(crate) fn try_dispatch_event(event: &str, data: Value) -> bool {
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn dispatch_input_notification(event: &str) {
     // Keep native input notifications ordered with SurfaceClasses capture.
-    send_priority(Task::After {
-        event: event.into(),
-        data: "{}".into(),
-    });
+    queue_after(event, "{}", send_priority);
 }
 
 fn ask(event: &str, data: &str) -> Verdict {

@@ -282,6 +282,8 @@ declare namespace Equicord {
         stop?(): void;
         /** Runs on each READY without decoding the session payload. Use gateway.READY for its data. */
         onReady?(): void | Promise<void>;
+        /** Runs after the stores ingest READY_SUPPLEMENTAL, without copying its payload into JS. */
+        onReadySupplemental?(): void | Promise<void>;
         /** Runs after Discord has handled the event. "*" matches every event.
          * "equicord:notification" is sent with a MessageNotification when Phoenix notifies about a message.
          * "equicord:keydown" and "equicord:keyup" are sent with a KeyEvent, "equicord:modifiers" with Modifiers. */

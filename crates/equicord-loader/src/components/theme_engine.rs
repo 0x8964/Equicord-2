@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::api::{settings_model, styles};
@@ -149,18 +149,11 @@ struct ThemeKey {
     flags: [u8; 12],
 }
 
+#[derive(Clone, Copy, PartialEq)]
 struct CachedTheme {
     key: ThemeKey,
     theme: *const ManaTheme,
 }
-
-static CACHED: [AtomicPtr<CachedTheme>; 8] = [const { AtomicPtr::new(core::ptr::null_mut()) }; 8];
-static NEXT_CACHED: AtomicUsize = AtomicUsize::new(0);
-static REBUILD_LOCK: Mutex<()> = Mutex::new(());
-
-static DELETED_TEXT_REV: AtomicU64 = AtomicU64::new(u64::MAX);
-static DELETED_TEXT_THEME: AtomicPtr<ManaTheme> = AtomicPtr::new(core::ptr::null_mut());
-static DELETED_TEXT_LOCK: Mutex<()> = Mutex::new(());
 
 type Leaked = Mutex<Option<HashMap<u64, usize>>>;
 static LEAKED_STATICS: Leaked = Mutex::new(None);
@@ -168,6 +161,10 @@ static LEAKED_THEMES: Leaked = Mutex::new(None);
 static LEAKED_PALETTES: Leaked = Mutex::new(None);
 
 thread_local! {
+    // Phoenix borrows the interned themes, never these lookup entries.
+    static CACHED: [Cell<Option<CachedTheme>>; 8] = const { [const { Cell::new(None) }; 8] };
+    static NEXT_CACHED: Cell<usize> = const { Cell::new(0) };
+    static DELETED_TEXT_THEME: Cell<Option<(CachedTheme, *const ManaTheme)>> = const { Cell::new(None) };
     static DELETED_TEXT_OVERRIDE: Cell<bool> = const { Cell::new(false) };
     static DRAWN_ROOT: Cell<u64> = const { Cell::new(0) };
     static IN_OVERLAY: Cell<bool> = const { Cell::new(false) };
@@ -1086,28 +1083,19 @@ fn build_deleted_text_theme(active: *const ManaTheme) -> *mut ManaTheme {
     unsafe { leak_once(&LEAKED_THEMES, custom_mana) as *const ManaTheme }.cast_mut()
 }
 
-fn deleted_text_theme(active: *const ManaTheme, rev_key: u64) -> *const ManaTheme {
-    if DELETED_TEXT_REV.load(Ordering::Acquire) == rev_key {
-        let ptr = DELETED_TEXT_THEME.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            return ptr;
-        }
-    }
-    let _guard = DELETED_TEXT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if DELETED_TEXT_REV.load(Ordering::Acquire) == rev_key {
-        let ptr = DELETED_TEXT_THEME.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            return ptr;
-        }
+fn deleted_text_theme(active: *const ManaTheme, key: ThemeKey) -> *const ManaTheme {
+    let source = CachedTheme { key, theme: active };
+    if let Some((cached, theme)) = DELETED_TEXT_THEME.get()
+        && cached == source
+    {
+        return theme;
     }
     let next = build_deleted_text_theme(active);
-    if !next.is_null() {
-        DELETED_TEXT_THEME.store(next, Ordering::Release);
-        DELETED_TEXT_REV.store(rev_key, Ordering::Release);
-        next
-    } else {
-        active
+    if next.is_null() {
+        return active;
     }
+    DELETED_TEXT_THEME.set(Some((source, next)));
+    next
 }
 
 extern "C-unwind" fn mana_theme_current_detour(app: *const c_void, location: *const c_void) -> *const ManaTheme {
@@ -1124,13 +1112,11 @@ extern "C-unwind" fn mana_theme_wrapper_detour(app: *const c_void) -> *const Man
     // SAFETY: `try_global::<Scopes>` takes the app and returns the `Vec` of pushed themes or null.
     let scopes: extern "C-unwind" fn(*const c_void) -> *const [usize; 3] =
         unsafe { core::mem::transmute(SCOPES.load(Ordering::Relaxed)) };
-    // SAFETY: the scopes `Vec` is an app global and outlives this call, and cache entries are never freed.
+    // SAFETY: the scopes `Vec` is an app global and outlives this call.
     // The wrapper returns the top scope whenever one is pushed. Those are deliberately different themes.
     if unsafe { scopes(app).as_ref() }.is_some_and(|scopes| scopes[2] != 0)
-        || CACHED
-            .iter()
-            .any(|slot| unsafe { slot.load(Ordering::Acquire).as_ref() }.is_some_and(|c| c.theme == theme))
-        || theme == DELETED_TEXT_THEME.load(Ordering::Acquire).cast_const()
+        || CACHED.with(|slots| slots.iter().any(|slot| slot.get().is_some_and(|c| c.theme == theme)))
+        || DELETED_TEXT_THEME.get().is_some_and(|(_, cached)| theme == cached)
     {
         return theme;
     }
@@ -1178,45 +1164,27 @@ fn themed(orig: *const ManaTheme) -> *const ManaTheme {
     let (base, saturation, flags) = unsafe { orig.as_ref() }.map_or((0, 1.0f32.to_bits(), [0; 12]), |o| {
         (o.base_theme, o.saturation.to_bits(), o.flags)
     });
+    let orig_is_light = base == 1;
+    styles::set_host_light_mode(orig_is_light);
     let key = ThemeKey {
         revision: styles::theme_revision(),
         base,
         saturation,
         flags,
     };
-    let orig_is_light = base == 1;
-    styles::set_host_light_mode(orig_is_light);
-
-    // SAFETY: cache entries are leaked and never freed.
-    let cached = || {
-        CACHED
-            .iter()
-            .find_map(|slot| unsafe { slot.load(Ordering::Acquire).as_ref() }.filter(|c| c.key == key))
-    };
-    let active = match cached() {
-        Some(c) => c.theme,
-        None => {
-            let _guard = REBUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            cached().map_or_else(
-                || {
-                    let theme = rebuild_theme(orig, orig_is_light).cast_const();
-                    let entry = Box::leak(Box::new(CachedTheme { key, theme }));
-                    CACHED[NEXT_CACHED.fetch_add(1, Ordering::Relaxed) % CACHED.len()].store(entry, Ordering::Release);
-                    theme
-                },
-                |c| c.theme,
-            )
+    let active = CACHED.with(|slots| {
+        if let Some(entry) = slots.iter().filter_map(Cell::get).find(|c| c.key == key) {
+            return entry.theme;
         }
-    };
+        let theme = rebuild_theme(orig, orig_is_light).cast_const();
+        let index = NEXT_CACHED.get();
+        slots[index].set(Some(CachedTheme { key, theme }));
+        NEXT_CACHED.set((index + 1) % slots.len());
+        theme
+    });
     let active = if active.is_null() { orig } else { active };
 
     if DELETED_TEXT_OVERRIDE.with(Cell::get) {
-        let base_theme_byte = if !active.is_null() {
-            u64::from(unsafe { (*active).base_theme })
-        } else {
-            0
-        };
-        let key = (key.revision << 4) | (u64::from(orig_is_light) << 3) | (base_theme_byte & 0x7);
         return deleted_text_theme(active, key);
     }
     active
@@ -1640,9 +1608,7 @@ mod tests {
         for (tag, layout) in [(0usize, ThemeLayout::default_dev()), (1usize, CANARY_LAYOUT)] {
             FAKE_LAYOUT.store(tag, Ordering::Relaxed);
             set_layout(layout);
-            CACHED
-                .iter()
-                .for_each(|slot| slot.store(core::ptr::null_mut(), Ordering::Relaxed));
+            CACHED.with(|slots| slots.iter().for_each(|slot| slot.set(None)));
 
             let dark = rebuild_theme(core::ptr::null(), false);
             let light = rebuild_theme(core::ptr::null(), true);
@@ -1654,6 +1620,14 @@ mod tests {
             let deleted = build_deleted_text_theme(dark);
             assert!(!deleted.is_null());
             assert_eq!(build_deleted_text_theme(dark), deleted);
+            let key = ThemeKey {
+                revision: 1,
+                base: 0,
+                saturation: 1.0f32.to_bits(),
+                flags: [0; 12],
+            };
+            assert_eq!(deleted_text_theme(dark, key), deleted);
+            assert_eq!(deleted_text_theme(light, key), build_deleted_text_theme(light));
 
             // SAFETY: `dark` points to a leaked `StaticTheme` with its palette at `layout.palette_offset`.
             let palette =

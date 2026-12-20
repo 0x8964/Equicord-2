@@ -58,11 +58,12 @@ export function typingIndicator(options: () => Options) {
         const text = who.slice(0, 42) + (group.length === 1 ? " is" : " are") + " typing" + where + (config.dots ? "..." : "");
         children.push({ type: "text", text, size: 12, color: "muted" });
         const node: Equicord.UiNode = { type: "row", align: "center", gap: 4, children };
-        const key = JSON.stringify(node);
+        const meta = { node, channelId: config.currentOnly ? latest.channel : undefined };
+        const key = JSON.stringify(meta);
         if (key === previous) return;
         previous = key;
-        if (remove) updateHeaderBarButton("typing", { node });
-        else remove = addChannelToolbarButton("typing", { node });
+        if (remove) updateHeaderBarButton("typing", meta);
+        else remove = addChannelToolbarButton("typing", meta);
     }
 
     function stop() {

@@ -1966,7 +1966,11 @@ impl Engine {
                     let name = self.loaded[index].plugin.name;
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         // Avoid copying the session into QuickJS for plugins that only need the signal.
-                        let payload = if event == "READY" && !bridge.get::<_, bool>("needsReadyData")? {
+                        let payload = if matches!(event.as_str(), "READY" | "READY_SUPPLEMENTAL")
+                            && !bridge
+                                .get::<_, Function>("needsReadyData")?
+                                .call::<_, bool>((event.as_str(),))?
+                        {
                             ""
                         } else {
                             data.as_str()
@@ -2315,6 +2319,9 @@ impl Engine {
         while let Ok(task) = high.try_recv() {
             if matches!(task, Task::Wake) {
                 continue;
+            }
+            if matches!(task, Task::After { .. }) {
+                super::after_taken();
             }
             self.handle(task);
             super::task_done();

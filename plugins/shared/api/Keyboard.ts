@@ -57,6 +57,8 @@ let stopPreventing: (() => void) | undefined;
 let stopListening: (() => void)[] = [];
 
 function dispatch(type: KeyboardEvent["type"], data: Equicord.KeyEvent, passive: boolean | null): boolean {
+    // Windows reports AltGr as Ctrl+Alt. Leave printable input to the focused control.
+    if (passive === false && data.ctrl && data.alt && data.keyChar && !/[\u0000-\u001f\u007f]/.test(data.keyChar)) return false;
     const [namedKey, namedCode] = Object.hasOwn(named, data.key) ? named[data.key] : [];
     const fn = /^f\d+$/.test(data.key) ? data.key.toUpperCase() : undefined;
     // Phoenix's key up carries no keyChar, so it reuses what the key went down as.

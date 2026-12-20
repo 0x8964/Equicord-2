@@ -157,7 +157,8 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 function onKeyUp(e: KeyboardEvent) {
-    if (e.key === "Control" && !e.ctrlKey) endCycleSession();
+    // A key release can already report Ctrl up before the modifier notification arrives.
+    if (!e.ctrlKey) endCycleSession();
 }
 
 function getDisplayName(id: string): string {

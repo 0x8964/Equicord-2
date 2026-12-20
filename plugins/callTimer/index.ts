@@ -115,6 +115,20 @@ function disconnect() {
     members.clear();
 }
 
+function syncMembers(me: string, channelId: string) {
+    const previous = new Map(members);
+    members.clear();
+    if (settings.store.allCallTimers) {
+        const now = Date.now();
+        for (const state of VoiceStateStore.getVoiceStatesForChannel(channelId)) {
+            if (typeof state.user_id !== "string" || state.user_id === me) continue;
+            members.set(state.user_id, previous.get(state.user_id) ?? now);
+            if (members.size >= 64) break;
+        }
+    }
+    if (settings.store.trackSelf) members.set(me, joined);
+}
+
 function voiceState(data: Record<string, any>) {
     const me = UserStore.getCurrentUser()?.id;
     const id = data?.user_id;
@@ -124,12 +138,7 @@ function voiceState(data: Record<string, any>) {
         if (typeof data.channel_id !== "string") return;
         channel = data.channel_id;
         joined = Date.now();
-        if (settings.store.allCallTimers) {
-            for (const state of VoiceStateStore.getVoiceStatesForChannel(data.channel_id)) {
-                if (typeof state.user_id === "string" && state.user_id !== me && members.size < 64) members.set(state.user_id, joined);
-            }
-        }
-        if (settings.store.trackSelf) members.set(me, joined);
+        syncMembers(me, data.channel_id);
         render();
         return;
     }
@@ -144,8 +153,10 @@ function voiceState(data: Record<string, any>) {
 function syncVoice() {
     const me = UserStore.getCurrentUser()?.id;
     const state = me && VoiceStateStore.getVoiceStateForUser(me);
-    if (state) voiceState(state);
-    else disconnect();
+    if (!me || !state) return disconnect();
+    if (!channel || state.channel_id !== channel) return voiceState(state);
+    syncMembers(me, channel);
+    if (expanded) render();
 }
 
 definePlugin({
@@ -159,6 +170,7 @@ definePlugin({
     start: syncVoice,
     stop: disconnect,
     onReady: syncVoice,
+    onReadySupplemental: syncVoice,
     gateway: {
         VOICE_STATE_UPDATE: voiceState,
     },

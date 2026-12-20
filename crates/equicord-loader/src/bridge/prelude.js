@@ -3190,6 +3190,7 @@
             surfaceProviders.clear();
             surfaceProvidersRunning = true;
             if (plugin.onReady) listen("after", true)("READY", plugin.onReady.bind(plugin));
+            if (plugin.onReadySupplemental) listen("after", true)("READY_SUPPLEMENTAL", plugin.onReadySupplemental.bind(plugin));
             for (const kind of ["before", "after"]) {
                 const listed = (kind === "before" ? plugin.gatewayBefore : plugin.gateway) ?? {};
                 for (const [event, handler] of Object.entries(listed)) listen(kind)(event, handler.bind(plugin));
@@ -3312,9 +3313,9 @@
             }
             return changed ? JSON.stringify(value) : undefined;
         },
-        get needsReadyData() {
+        needsReadyData(event) {
             if (handlers.after.has("*")) return true;
-            for (const entry of handlers.after.get("READY") ?? []) if (!entry.signal) return true;
+            for (const entry of handlers.after.get(event) ?? []) if (!entry.signal) return true;
             return false;
         },
         after(event, json) {

@@ -8,7 +8,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::components::gpui::{self, Div, Gpui};
-use crate::plugin_api::header_bar::registry::Placement;
 use crate::plugin_api::notifications::card;
 use crate::utils::arguments;
 use crate::utils::flow::{self, Holder, Value};
@@ -40,7 +39,6 @@ const SCOPE_ARGUMENTS: usize = 5;
 
 static TITLE: AtomicUsize = AtomicUsize::new(0);
 pub(super) static BUTTON: OnceLock<Button> = OnceLock::new();
-pub(super) static CLOSURE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(windows, target_arch = "x86_64"))]
 static TITLE_SCOPE: AtomicUsize = AtomicUsize::new(0);
 
@@ -204,10 +202,8 @@ extern "C" fn title_post(out: *mut Div, closure: usize) {
     if !gpui::is_ready() {
         return;
     }
-    CLOSURE.store(closure, Ordering::Relaxed);
-    // SAFETY: the native builder initialized the Div at out, and render reads it only when it adds buttons.
-    let row = super::render(&Gpui, Placement::HeaderBar, || unsafe { out.read() });
-    CLOSURE.store(0, Ordering::Relaxed);
+    // SAFETY: the title builder keeps its closure alive and initialized the Div at out.
+    let row = unsafe { super::render(&Gpui, super::Bar::Title { closure }, || out.read()) };
     if let Some(row) = row {
         // SAFETY: the caller owns the rebuilt Div through out.
         unsafe { out.write(row) };

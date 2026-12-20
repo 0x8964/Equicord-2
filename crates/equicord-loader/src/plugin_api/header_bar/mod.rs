@@ -31,7 +31,6 @@ static HEADER_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static FACTORIES_ASKED: Mutex<Option<Instant>> = Mutex::new(None);
 const FACTORY_GAP: Duration = Duration::from_secs(1);
 static TOOLBAR: OnceLock<Toolbar> = OnceLock::new();
-static APP: AtomicUsize = AtomicUsize::new(0);
 const POPOUT_WIDTH: f32 = 320.0;
 const POPOUT_GAP: f32 = 8.0;
 
@@ -293,9 +292,35 @@ enum Button {
     Native(&'static str, HeaderBarButton),
 }
 
-pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) -> Option<Div> {
+#[derive(Clone, Copy)]
+enum Bar {
+    Title { closure: usize },
+    Channel { app: usize, id: u64 },
+}
+
+impl Bar {
+    fn includes(self, meta: &serde_json::Value) -> bool {
+        let toolbar = meta["location"].as_str() == Some("channeltoolbar");
+        match self {
+            Self::Title { .. } => !toolbar,
+            Self::Channel { id, .. } => {
+                toolbar
+                    && meta["channelId"]
+                        .as_str()
+                        .is_none_or(|channel| id != 0 && channel.parse::<u64>() == Ok(id))
+            }
+        }
+    }
+}
+
+// The builder argument must stay borrowed from the matching native render callback.
+unsafe fn render(g: &Gpui, bar: Bar, row: impl FnOnce() -> Div) -> Option<Div> {
+    let (placement, builder_arg) = match bar {
+        Bar::Title { closure } => (Placement::HeaderBar, closure),
+        Bar::Channel { app, .. } => (Placement::ChannelToolbar, app),
+    };
     let channel_toolbar = placement == Placement::ChannelToolbar;
-    let entries = crate::plugin_api::extensions::visible_for_slot("header_bar");
+    let [entries] = crate::plugin_api::extensions::visible_matching(["header_bar"], |entry| bar.includes(&entry.meta));
     if entries.iter().any(|entry| entry.meta["render"] == true) {
         let mut asked = FACTORIES_ASKED.lock().unwrap_or_else(|e| e.into_inner());
         if asked.is_none_or(|at| at.elapsed() >= FACTORY_GAP) {
@@ -305,7 +330,6 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
     }
     let mut buttons: Vec<(f64, Button)> = entries
         .into_iter()
-        .filter(|entry| (entry.meta["location"].as_str() == Some("channeltoolbar")) == channel_toolbar)
         .filter(|entry| entry.meta["visible"] != false)
         .map(|entry| (entry.meta["priority"].as_f64().unwrap_or(0.0), Button::Js(entry)))
         .collect();
@@ -383,7 +407,7 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
                         .as_bool()
                         .or_else(|| entry.meta["active"].as_bool())
                         .map_or(2, u32::from);
-                    let app = APP.load(Ordering::Relaxed);
+                    let app = builder_arg;
                     match TOOLBAR.get() {
                         None => Err("the toolbar button builder was not found"),
                         Some(_) if app == 0 => Err("the toolbar renderer gave no App"),
@@ -397,7 +421,7 @@ pub(crate) fn render(g: &Gpui, placement: Placement, row: impl FnOnce() -> Div) 
                         )),
                     }
                 } else {
-                    let closure = title_bar::CLOSURE.load(Ordering::Relaxed);
+                    let closure = builder_arg;
                     match title_bar::BUTTON.get() {
                         None => Err("the title bar button builder was not found"),
                         Some(_) if closure == 0 => Err("the title bar gave no closure"),
@@ -572,30 +596,30 @@ extern "C" fn eq_header_bar_post(out: *mut [u64; 4], ch_tag: u64, ch_id: u64, cx
     if ch_tag == 1 {
         crate::plugin_api::extensions::record_active_channel(ch_id);
     }
-    crate::plugin_api::chat_buttons::MAIN_CHANNEL.store(if ch_tag == 1 { ch_id } else { 0 }, Ordering::Relaxed);
-    if out.is_null() || !gpui::is_ready() {
+    let id = if ch_tag == 1 { ch_id } else { 0 };
+    crate::plugin_api::chat_buttons::MAIN_CHANNEL.store(id, Ordering::Relaxed);
+    if out.is_null() || cx.is_null() || !gpui::is_ready() {
         return;
     }
-    // SAFETY: the renderer's last argument is its `&mut Context`, which starts with the `&mut App`.
-    APP.store(unsafe { cx.read() }, Ordering::Relaxed);
     // SAFETY: `out` holds the initialized 32-byte `AnyElement` written by the original renderer.
     let orig = unsafe { *out };
     if orig[0] == 0 {
         return;
     }
     let g = Gpui;
-    let Some(row) = render(&g, Placement::ChannelToolbar, || {
+    let row = || {
         g.style(g.flex(g.div()), |style| {
             style.px::<2>(style.layout.gap, 4.0);
             style.put(style.layout.align_items, 4u8); // Center
         })
-    }) else {
+    };
+    // SAFETY: the renderer's Context starts with the App borrowed for this callback.
+    let Some(row) = (unsafe { render(&g, Bar::Channel { app: cx.read(), id }, row) }) else {
         return;
     };
     let row = g.push_any(row, orig);
     // SAFETY: `orig` was moved into `row`; `into_any` writes the wrapped `AnyElement` into `out`.
     g.into_any(row, out.cast());
-    APP.store(0, Ordering::Relaxed);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -684,8 +708,20 @@ pub fn install(image: &Image) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::Bar;
     use crate::utils::image::testing::load;
     use crate::utils::pins::{Address, Offset, Pins, Size};
+    use serde_json::json;
+
+    #[test]
+    fn a_channel_scoped_toolbar_node_stays_in_its_own_channel() {
+        let bar = Bar::Channel { app: 0, id: 42 };
+        assert!(bar.includes(&json!({"location":"channeltoolbar"})));
+        assert!(bar.includes(&json!({"location":"channeltoolbar","channelId":"42"})));
+        assert!(!bar.includes(&json!({"location":"channeltoolbar","channelId":"43"})));
+        assert!(!bar.includes(&json!({})));
+        assert!(Bar::Title { closure: 0 }.includes(&json!({})));
+    }
 
     #[test]
     fn locates_header_bar_hook() {

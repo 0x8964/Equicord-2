@@ -7,7 +7,7 @@
 // rather than `serde_json::Value` BTreeMap trees (~8-12x lower memory footprint on large
 // signed-in accounts, and zero re-serialization overhead on JS store queries).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -278,6 +278,18 @@ impl ClientState {
 }
 
 static STATE: RwLock<Option<ClientState>> = RwLock::new(None);
+static SESSION: AtomicU64 = AtomicU64::new(0);
+
+// REST responses may arrive after READY replaced the stores. Check the generation
+// while holding the same write lock that publishes the next session.
+fn apply_hydration(session: u64, apply: impl FnOnce(&mut ClientState)) -> bool {
+    let Ok(mut guard) = STATE.write() else { return false };
+    if session != SESSION.load(Ordering::Relaxed) {
+        return false;
+    }
+    apply(guard.get_or_insert_with(ClientState::default));
+    true
+}
 
 fn with_state_mut(f: impl FnOnce(&mut ClientState)) {
     if let Ok(mut guard) = STATE.write() {
@@ -430,6 +442,14 @@ fn record_channel(state: &mut ClientState, ch: &Value, guild_id: Option<&str>) {
         .insert(id.to_owned(), (resolved_guild.map(str::to_owned), compact(&entry)));
 }
 
+fn unique_channel_ids(ids: &[Value]) -> Vec<&str> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    ids.iter()
+        .filter_map(Value::as_str)
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
 fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Value>) {
     let Some(gid) = guild.get("id").and_then(Value::as_str) else {
         return;
@@ -452,15 +472,13 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
     };
     if !has_channels {
         for (cid, (ch_gid, _)) in &state.channels {
-            if ch_gid.as_deref() == Some(gid) && !channel_ids.iter().any(|v| v.as_str() == Some(cid.as_str())) {
+            if ch_gid.as_deref() == Some(gid) {
                 channel_ids.push(Value::String(cid.clone()));
             }
         }
     }
     let mut push_channel = |ch: &Value| {
-        if let Some(cid) = ch.get("id").and_then(Value::as_str)
-            && !channel_ids.iter().any(|v| v.as_str() == Some(cid))
-        {
+        if let Some(cid) = ch.get("id").and_then(Value::as_str) {
             channel_ids.push(Value::String(cid.to_owned()));
         }
         record_channel(state, ch, Some(gid));
@@ -541,7 +559,7 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
         "stickers": array_field("stickers"),
         "members": members,
         "member_count": guild.get("member_count").or_else(|| existing.as_ref().and_then(|e| e.get("member_count"))).cloned().unwrap_or(Value::Null),
-        "channel_ids": channel_ids,
+        "channel_ids": unique_channel_ids(&channel_ids),
     });
     if let (Ok(id), Some(owner)) = (gid.parse(), summary["owner_id"].as_str().and_then(|o| o.parse().ok())) {
         state.guild_owners.insert(id, owner);
@@ -690,24 +708,8 @@ pub fn ingest(event: &str, data_json: &str) {
         return;
     };
     crate::plugin_api::user_settings::ingest(event, &data);
-    if event == "READY"
-        && let Some(map) = HYDRATED_CHANNELS.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-    {
-        map.clear();
-    }
-    with_state_mut(|state| match event {
+    let apply = |state: &mut ClientState| match event {
         "READY" => {
-            state.users.clear();
-            state.user_order.clear();
-            state.guilds.clear();
-            state.guild_owners.clear();
-            state.channels.clear();
-            state.relationships.clear();
-            state.voice_states.clear();
-            state.presences.clear();
-            state.presence_order.clear();
-            state.messages.clear();
-            state.message_channel_order.clear();
             if let Some(user) = data.get("user") {
                 state.me_id = user.get("id").and_then(Value::as_str).map(str::to_owned);
                 state.me = Some(compact(user));
@@ -1009,12 +1011,13 @@ pub fn ingest(event: &str, data_json: &str) {
                 data.get("channel_id").and_then(Value::as_str),
                 data.get("ids").and_then(Value::as_array),
             ) {
-                for id in ids.iter().filter_map(Value::as_str) {
+                let ids: HashSet<_> = ids.iter().filter_map(Value::as_str).collect();
+                for &id in &ids {
                     crate::api::gateway::supersede_message_patch(ch, id, None);
                     clear_historical_message_fields(id, None);
                     state.update_history_read(ch, id, None);
                 }
-                let was_deleted = |message: &CachedMessage| ids.iter().any(|id| id.as_str() == Some(&message.id));
+                let was_deleted = |message: &CachedMessage| ids.contains(message.id.as_str());
                 state
                     .history
                     .retain(|(channel, message)| channel != ch || !was_deleted(message));
@@ -1024,7 +1027,24 @@ pub fn ingest(event: &str, data_json: &str) {
             }
         }
         _ => {}
+    };
+    if event != "READY" {
+        return with_state_mut(apply);
+    }
+    // Keep store queries responsive while building the session. A previous history
+    // worker must not insert messages into the new session.
+    let mut next = ClientState::default();
+    apply(&mut next);
+    let previous = STATE.write().ok().and_then(|mut current| {
+        let mut channels = HYDRATED_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
+        PENDING_HYDRATE.store(0, Ordering::Relaxed);
+        SESSION.fetch_add(1, Ordering::Release);
+        channels.take();
+        #[cfg(not(test))]
+        HYDRATED_GUILDS.lock().unwrap_or_else(|e| e.into_inner()).take();
+        current.replace(next)
     });
+    drop(previous);
 }
 
 /// Fast zero-re-serialization JSON query interface called from QuickJS (`equicord.stores.*`).
@@ -1177,11 +1197,15 @@ pub fn hydrate_guild_async(guild_id: u64) {
     }
     #[cfg(not(test))]
     {
+        let session = SESSION.load(Ordering::Relaxed);
         if !crate::plugin_api::extensions::is_snowflake(guild_id) || !guild_needs_hydration(guild_id) {
             return;
         }
         {
             let mut guard = HYDRATED_GUILDS.lock().unwrap_or_else(|e| e.into_inner());
+            if session != SESSION.load(Ordering::Relaxed) {
+                return;
+            }
             let map = guard.get_or_insert_with(HashMap::new);
             let now = Instant::now();
             if map.get(&guild_id).is_some_and(|t| now.duration_since(*t) < HYDRATE_TTL) {
@@ -1204,7 +1228,7 @@ pub fn hydrate_guild_async(guild_id: u64) {
                 && (200..300).contains(&resp.status)
                 && let Ok(guild_val) = serde_json::from_str::<Value>(&resp.text)
             {
-                with_state_mut(|s| record_guild(s, &guild_val, None));
+                apply_hydration(session, |s| record_guild(s, &guild_val, None));
             }
         });
         let gid_str2 = guild_id.to_string();
@@ -1214,12 +1238,10 @@ pub fn hydrate_guild_async(guild_id: u64) {
                 && (200..300).contains(&resp.status)
                 && let Ok(Value::Array(channels)) = serde_json::from_str::<Value>(&resp.text)
             {
-                with_state_mut(|s| {
+                apply_hydration(session, |s| {
                     let mut cids = Vec::with_capacity(channels.len());
                     for ch in &channels {
-                        if let Some(cid) = ch.get("id").and_then(Value::as_str)
-                            && !cids.iter().any(|v: &Value| v.as_str() == Some(cid))
-                        {
+                        if let Some(cid) = ch.get("id").and_then(Value::as_str) {
                             cids.push(Value::String(cid.to_owned()));
                         }
                         record_channel(s, ch, Some(&gid_str2));
@@ -1231,21 +1253,14 @@ pub fn hydrate_guild_async(guild_id: u64) {
                                 .and_then(Value::as_array)
                                 .cloned()
                                 .unwrap_or_default();
-                            for cid in cids {
-                                if cid
-                                    .as_str()
-                                    .is_some_and(|cid_str| !merged.iter().any(|v| v.as_str() == Some(cid_str)))
-                                {
-                                    merged.push(cid);
-                                }
-                            }
-                            g["channel_ids"] = Value::Array(merged);
+                            merged.extend(cids);
+                            g["channel_ids"] = json!(unique_channel_ids(&merged));
                             *raw = compact(&g);
                         }
                     } else {
                         let shell = json!({
                             "id": gid_str2,
-                            "channel_ids": cids,
+                            "channel_ids": unique_channel_ids(&cids),
                         });
                         s.guilds.insert(gid_str2.clone(), compact(&shell));
                     }
@@ -1255,11 +1270,11 @@ pub fn hydrate_guild_async(guild_id: u64) {
     }
 }
 
-fn record_message_page(body: &str) {
+fn record_message_page(session: u64, body: &str) {
     if let Ok(Value::Array(mut msgs)) = serde_json::from_str::<Value>(body) {
         // Discord returns newest-first; store oldest-first to match MESSAGE_CREATE order.
         msgs.reverse();
-        with_state_mut(|s| {
+        apply_hydration(session, |s| {
             for m in &msgs {
                 record_message(s, m);
             }
@@ -1451,6 +1466,10 @@ pub(crate) fn hydrate_accessory_history(channel: u64, message: u64) {
 /// Passively hydrate an active channel's metadata, parent guild, and recent messages via
 /// Phoenix's native REST client when opened from local SQLite cache without gateway history.
 pub fn hydrate_channel_async(channel_id: u64) {
+    hydrate_channel(channel_id, SESSION.load(Ordering::Relaxed));
+}
+
+fn hydrate_channel(channel_id: u64, session: u64) {
     if !crate::plugin_api::extensions::is_snowflake(channel_id) {
         return;
     }
@@ -1463,6 +1482,9 @@ pub fn hydrate_channel_async(channel_id: u64) {
     })
     .unwrap_or((false, None, 0));
 
+    if session != SESSION.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(gid) = existing_gid {
         hydrate_guild_async(gid);
     }
@@ -1471,6 +1493,9 @@ pub fn hydrate_channel_async(channel_id: u64) {
     }
     {
         let mut guard = HYDRATED_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
+        if session != SESSION.load(Ordering::Relaxed) {
+            return;
+        }
         let map = guard.get_or_insert_with(HashMap::new);
         let now = Instant::now();
         if map
@@ -1500,7 +1525,9 @@ pub fn hydrate_channel_async(channel_id: u64) {
                     .get("guild_id")
                     .and_then(Value::as_str)
                     .and_then(|s| s.parse::<u64>().ok());
-                with_state_mut(|s| record_channel(s, &ch_val, None));
+                if !apply_hydration(session, |s| record_channel(s, &ch_val, None)) {
+                    return;
+                }
                 if let Some(gid) = gid {
                     if crate::plugin_api::extensions::live_context().channel_id == channel_id {
                         crate::plugin_api::extensions::record_active_guild(gid);
@@ -1515,16 +1542,23 @@ pub fn hydrate_channel_async(channel_id: u64) {
             json!({ "method": "GET", "path": format!("/channels/{channel_id}/messages?limit=50") }).to_string();
         crate::api::rest::send(&req_msgs, move |res| {
             let reason = match res {
-                Ok(resp) if (200..300).contains(&resp.status) => return record_message_page(&resp.text),
+                Ok(resp) if (200..300).contains(&resp.status) => return record_message_page(session, &resp.text),
                 Ok(resp) => format!("status {}", resp.status),
                 Err(err) => err,
             };
-            if let Some(map) = HYDRATED_CHANNELS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            let mut guard = HYDRATED_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
+            if session != SESSION.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(map) = guard.as_mut() {
                 map.remove(&channel_id);
             }
             if reason == "Discord is not ready yet" {
                 PENDING_HYDRATE.store(channel_id, Ordering::Relaxed);
-            } else if HYDRATE_FAILURE_LOGGED.set(()).is_ok() {
+                return;
+            }
+            drop(guard);
+            if HYDRATE_FAILURE_LOGGED.set(()).is_ok() {
                 crate::log(&format!("state: loading a channel's messages failed: {reason}"));
             }
         });
@@ -1532,6 +1566,7 @@ pub fn hydrate_channel_async(channel_id: u64) {
 }
 
 pub(crate) fn retry_pending_hydrate() {
+    let session = SESSION.load(Ordering::Acquire);
     let channel = PENDING_HYDRATE.swap(0, Ordering::Relaxed);
     if channel == 0 {
         return;
@@ -1539,7 +1574,7 @@ pub(crate) fn retry_pending_hydrate() {
     // Called from Phoenix's spawn hook, and the first REST call can scan the host image.
     let _ = std::thread::Builder::new()
         .name("equicord-hydrate".to_owned())
-        .spawn(move || hydrate_channel_async(channel));
+        .spawn(move || hydrate_channel(channel, session));
 }
 
 /// Returns any live visual override applied via `equicord.messages.updateMessage(...)` for
@@ -2223,7 +2258,10 @@ mod tests {
         assert_eq!(message_author("200", "303").as_deref(), Some("+390884143749136386"));
 
         let page = |id: &str, author: &str| json!({ "id": id, "channel_id": "201", "author": { "id": author } });
-        record_message_page(&json!([page("401", "390884143749136386"), page("400", "1")]).to_string());
+        record_message_page(
+            SESSION.load(Ordering::Relaxed),
+            &json!([page("401", "390884143749136386"), page("400", "1")]).to_string(),
+        );
         assert_eq!(message_author("201", "400").as_deref(), Some("1"));
         assert_eq!(message_author("201", "401").as_deref(), Some("390884143749136386"));
 
@@ -2235,6 +2273,35 @@ mod tests {
         assert_eq!(message_author("200", "500"), None);
         assert_eq!(message_author("200", "501").as_deref(), Some("390884143749136386"));
         assert_eq!(message_author("200", "600").as_deref(), Some("390884143749136386"));
+    }
+
+    #[test]
+    fn ready_replaces_old_session_data_and_keeps_channel_order_without_duplicates() {
+        let _lock = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset();
+        ingest(
+            "READY",
+            r#"{"user":{"id":"1"},"sessions":[{"status":"idle","activities":[{"type":0}]}]}"#,
+        );
+        let now = Instant::now();
+        let worker = queue_history_read(42, 300000000000000099, now).unwrap();
+        let HistoryWork::Read { started, .. } = next_history_read(worker, 42, now) else {
+            panic!()
+        };
+        ingest(
+            "READY",
+            r#"{"user":{"id":"848339671629299742"},"guilds":[{"id":"5","channels":[{"id":"9"},{"id":"6"}],"threads":[{"id":"6"},{"id":"8"}]}]}"#,
+        );
+        finish_history_read(
+            started,
+            Some(vec![
+                json!({"id":"300000000000000099","channel_id":"42","content":"old"}),
+            ]),
+        );
+        assert_eq!(query("message", "42", "300000000000000099"), Value::Null);
+        assert_eq!(query("status", "", ""), json!({"status":"online","activities":[]}));
+        assert_eq!(query("guild", "5", "")["channel_ids"], json!(["9", "6", "8"]));
+        reset();
     }
 
     #[test]

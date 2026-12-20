@@ -2322,12 +2322,15 @@ mod tests {
                             Ok(()),
                             "{variable}"
                         );
-                        assert!(render_window(&image, render).is_ok(), "{variable}");
+                        render_window(&image, render).unwrap_or_else(|refusal| {
+                            panic!("{variable}: {}", refusal.describe("the user panels render"))
+                        });
                     }
                     (target, pair_count)
                 }
                 Site::LastChild(target, render) => {
-                    assert!(render_window(&image, render).is_ok(), "{variable}");
+                    render_window(&image, render)
+                        .unwrap_or_else(|refusal| panic!("{variable}: {}", refusal.describe("the user panels render")));
                     let inline = locate_inline(&image).unwrap();
                     assert_eq!(
                         crate::utils::arguments::forwards(&image, inline.control, 4),

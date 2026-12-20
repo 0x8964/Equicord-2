@@ -579,19 +579,12 @@ function handleKeybindAction(action: string, value?: string): void {
         return;
     }
 
-    if (action.startsWith("kb-reset:")) {
-        const settingKey = map[action.slice(9)];
-        if (settingKey) {
-            settings.store[settingKey] = DEFAULT_KEYBINDS[settingKey];
-            keybindError = null;
-        }
-        return;
-    }
-
-    if (action.startsWith("kb:")) {
-        const settingKey = map[action.slice(3)];
-        const cleaned = (value ?? "").trim().toUpperCase();
-        if (!settingKey || !cleaned) return;
+    const reset = action.startsWith("kb-reset:");
+    if (reset || action.startsWith("kb:")) {
+        const settingKey = map[action.slice(reset ? 9 : 3)];
+        if (!settingKey) return;
+        const cleaned = reset ? DEFAULT_KEYBINDS[settingKey] : (value ?? "").trim().toUpperCase();
+        if (!cleaned) return;
 
         const allKeybinds: Record<keyof typeof DEFAULT_KEYBINDS, string> = {
             closeTabKeybind: settings.store.closeTabKeybind,
@@ -794,9 +787,9 @@ function normalizeKeybind(value: string): string | undefined {
 
 function handleKeyDown(event: KeyboardEvent): void {
     // Phoenix does not say whether a text input has focus, so shortcuts run only with a modifier, as upstream does while typing.
-    if ((!event.ctrlKey && !event.metaKey && !event.altKey) || (event.ctrlKey && event.metaKey)) return;
+    if (event.metaKey || (!event.ctrlKey && !event.altKey)) return;
     const shortcut = [
-        (event.ctrlKey || event.metaKey) && "CTRL",
+        event.ctrlKey && "CTRL",
         event.shiftKey && "SHIFT",
         event.altKey && "ALT",
         event.key === " " ? "SPACE" : event.key.toUpperCase(),

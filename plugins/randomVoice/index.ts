@@ -31,6 +31,15 @@ function stopRecording() {
     removeKeyListener("keydown", recordKeybind);
 }
 
+function syncKeybind() {
+    if (settings.store.keybindEnabled) {
+        addKeyListener("keydown", onKeyDown);
+    } else {
+        stopRecording();
+        removeKeyListener("keydown", onKeyDown);
+    }
+}
+
 function formatKeybind(keybind: string | string[]) {
     return Array.isArray(keybind) ? keybind.join("+") : keybind;
 }
@@ -180,16 +189,17 @@ const settings = definePluginSettings({
         onAction(action: string) {
             if (action === "toggle-keybind") {
                 settings.store.keybindEnabled = !settings.store.keybindEnabled;
-                if (!settings.store.keybindEnabled) stopRecording();
-            } else if (action === "record-keybind") {
+                syncKeybind();
+            } else if (action === "record-keybind" && settings.store.keybindEnabled) {
                 isRecordingKeybind = true;
                 addKeyListener("keydown", recordKeybind);
             } else if (action === "reset-keybind") {
+                stopRecording();
                 Storage.set("keybind", DEFAULT_KEYBIND);
             }
         },
     },
-    keybindEnabled: { description: "Show the random voice keybind controls", type: OptionType.BOOLEAN, default: false, hidden: true },
+    keybindEnabled: { description: "Show the random voice keybind controls", type: OptionType.BOOLEAN, default: false, hidden: true, onChange: syncKeybind },
     UserAmountOperation: {
         description: "Select an operation for the amounts of users",
         type: OptionType.SELECT,
@@ -357,7 +367,7 @@ definePlugin({
                 joinRandomVoice();
             },
         });
-        addKeyListener("keydown", onKeyDown);
+        syncKeybind();
     },
 
     stop() {

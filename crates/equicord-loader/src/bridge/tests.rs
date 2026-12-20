@@ -4,6 +4,7 @@ use std::sync::mpsc::Receiver;
 use super::engine::Engine;
 use super::*;
 
+use crate::api::gateway;
 use crate::api::settings_model::tests::LOCK;
 use crate::utils::fnv::{FNV1A_64_OFFSET, fnv1a_64};
 
@@ -2484,6 +2485,40 @@ fn keyword_notify_matches_entries_injects_mention_and_manages_ui() {
     assert!(!cleared.to_string().contains("Recent Matches"), "{cleared}");
 
     plugins::unregister("KeywordNotify");
+}
+
+#[test]
+fn call_timer_and_typing_tweaks_use_the_live_channel_stores() {
+    use crate::plugin_api::extensions::{all_entries, clear_active_channel, record_active_channel};
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::api::state::ingest("READY", r#"{"user":{"id":"848339671629299742","username":"thororen"}}"#);
+    rig.builtin("CallTimer");
+    rig.builtin("TypingTweaks");
+    let entry = |name: &str| {
+        all_entries()
+            .into_iter()
+            .find(|e| e.slot == "header_bar" && e.owner == name)
+    };
+    assert!(entry("CallTimer").is_none());
+    crate::api::state::ingest(
+        "READY_SUPPLEMENTAL",
+        r#"{"guilds":[{"voice_states":[{"user_id":"848339671629299742","channel_id":"42"}]}]}"#,
+    );
+    rig.after("READY_SUPPLEMENTAL", "unused");
+    assert_eq!(entry("CallTimer").unwrap().meta["label"], "00:00");
+    record_active_channel(300000000000000001);
+    rig.after("TYPING_START", r#"{"channel_id":"300000000000000002","user_id":"1"}"#);
+    assert!(entry("TypingTweaks").is_none());
+    rig.after(
+        "TYPING_START",
+        r#"{"channel_id":"300000000000000001","user_id":"1","member":{"nick":"nobody"}}"#,
+    );
+    assert_eq!(entry("TypingTweaks").unwrap().meta["channelId"], "300000000000000001");
+    rig.after("READY", "{}");
+    assert!(entry("TypingTweaks").is_none());
+    clear_active_channel();
+    crate::api::state::reset();
 }
 
 #[test]
@@ -5585,6 +5620,37 @@ fn a_failed_channel_load_is_retried_on_the_next_open_and_a_loaded_one_is_not_ask
 
     assert_eq!(loads.lock().unwrap().len(), 2);
     assert_eq!(stored_content(&mut rig, "TestHydratedAfterFailure"), "loaded");
+}
+
+#[test]
+fn a_channel_page_from_before_ready_cannot_repopulate_the_new_session() {
+    use crate::api::state::{hydrate_channel_async, ingest, query, reset};
+    let _rig = Rig::new();
+    reset();
+    ingest("READY", r#"{"user":{"id":"1"}}"#);
+    crate::api::rest::set_test_mock(Some(|req: &Value| {
+        let text = if req["path"].as_str().unwrap().ends_with("/messages?limit=50") {
+            ingest("READY", r#"{"user":{"id":"2"}}"#);
+            json!([{ "id": "456789012345678901", "channel_id": HYDRATE_CHANNEL, "content": "previous" }])
+        } else {
+            json!({ "id": HYDRATE_CHANNEL, "type": 1 })
+        }
+        .to_string();
+        Ok(crate::api::rest::Response {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            bytes: text.clone().into_bytes(),
+            text,
+        })
+    }));
+    let channel = HYDRATE_CHANNEL.parse().unwrap();
+    hydrate_channel_async(channel);
+    assert_eq!(query("messages", HYDRATE_CHANNEL, ""), json!([]));
+    let loads = mock_channel_loads(None);
+    hydrate_channel_async(channel);
+    assert_eq!(loads.lock().unwrap().len(), 1);
+    assert_eq!(query("messages", HYDRATE_CHANNEL, "")[0]["content"], "loaded");
+    reset();
 }
 
 #[test]
@@ -10279,6 +10345,75 @@ fn profile_sections_render_per_user_and_side_in_priority_order() {
 }
 
 #[test]
+fn keyboard_notifications_reach_plugins_before_the_next_shortcut() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestKeyOrder",
+        r#"
+        let seen = [];
+        equicord.definePlugin({
+            gateway: {
+                "equicord:keydown"() { seen.push("down") },
+                "equicord:keyup"() { seen.push("up") },
+                "equicord:modifiers"() { seen.push("release") }
+            },
+            gatewayBefore: { "equicord:keydown"() { return seen } }
+        })"#,
+    );
+    let waiting = AFTER_QUEUED.load(Ordering::Relaxed);
+    let (sender, high) = channel();
+    *HIGH_TASKS.lock().unwrap() = Some(sender);
+    for event in ["equicord:keydown", "equicord:keyup", "equicord:modifiers"] {
+        gateway::emit(event, "{}");
+    }
+    let (reply, answer) = sync_channel(1);
+    send_priority(Task::Before {
+        event: "equicord:keydown".into(),
+        data: "{}".into(),
+        deadline: Instant::now() + Duration::from_secs(1),
+        reply,
+    });
+    *HIGH_TASKS.lock().unwrap() = None;
+    clear_wake();
+    let (_, empty) = channel();
+    rig.engine.run_prioritized(&high, &empty);
+    assert!(matches!(answer.try_recv(), Ok(Verdict::Replace(data)) if data == r#"["down","up","release"]"#));
+    assert_eq!(AFTER_QUEUED.load(Ordering::Relaxed), waiting);
+}
+
+#[test]
+fn random_voice_only_intercepts_while_the_shortcut_is_enabled() {
+    let mut rig = Rig::new();
+    settings_model::set("plugins.RandomVoice.keybindEnabled", false);
+    rig.builtin("RandomVoice");
+    assert_eq!(gateway::registered("equicord:keydown"), 0);
+    rig.ui_action("RandomVoice", "keybind", "toggle-keybind", None);
+    assert!(gateway::has_before("equicord:keydown"));
+    rig.ui_action("RandomVoice", "keybind", "record-keybind", None);
+    let altgr = r#"{"key":"q","keyChar":"@","ctrl":true,"alt":true,"shift":false,"meta":false}"#;
+    assert!(matches!(rig.before("equicord:keydown", altgr), Some(Verdict::Pass)));
+    rig.ui_action("RandomVoice", "keybind", "toggle-keybind", None);
+    for event in ["equicord:keydown", "equicord:keyup", "equicord:modifiers"] {
+        assert_eq!(gateway::registered(event), 0);
+    }
+}
+
+#[test]
+fn resetting_one_channel_tab_shortcut_cannot_duplicate_another() {
+    let mut rig = Rig::new();
+    settings_model::put("plugins.ChannelTabs.closeTabKeybind", json!("CTRL+K"));
+    settings_model::put("plugins.ChannelTabs.newTabKeybind", json!("Control + W"));
+    rig.builtin("ChannelTabs");
+    rig.ui_action("ChannelTabs", "keybindsSection", "kb-reset:close", None);
+    assert_eq!(
+        settings_model::value("plugins.ChannelTabs.closeTabKeybind"),
+        Some(json!("CTRL+K"))
+    );
+    settings_model::remove("plugins.ChannelTabs.newTabKeybind");
+    settings_model::remove("plugins.ChannelTabs.closeTabKeybind");
+}
+
+#[test]
 fn channel_tab_keybinds_normalize_modifiers_and_close_once_per_press() {
     use crate::plugin_api::extensions::{clear_active_channel, record_active_channel};
     static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -10288,6 +10423,7 @@ fn channel_tab_keybinds_normalize_modifiers_and_close_once_per_press() {
         Ok(Value::Null)
     });
     settings_model::put("plugins.ChannelTabs.closeTabKeybind", json!(" shift + Control + w "));
+    settings_model::put("plugins.ChannelTabs.newTabKeybind", json!("CTRL+T"));
     rig.builtin("ChannelTabs");
     rig.pump();
     let key = |name: &str, shift: bool, repeat: bool| {
@@ -10308,6 +10444,8 @@ fn channel_tab_keybinds_normalize_modifiers_and_close_once_per_press() {
         ));
     }
     clear_active_channel();
+    let win_tab = r#"{"key":"tab","keyChar":null,"ctrl":false,"alt":false,"shift":false,"meta":true}"#;
+    assert!(matches!(rig.before("equicord:keydown", win_tab), Some(Verdict::Pass)));
     assert!(matches!(
         rig.before("equicord:keydown", &key("w", false, false)),
         Some(Verdict::Pass)
@@ -10384,6 +10522,7 @@ fn recent_dm_keybind_ignores_extra_modifiers_and_opens_once_on_control_release()
     rig.after("MESSAGE_CREATE", r#"{"channel_id":"300000000000000003"}"#);
     assert!(matches!(rig.before("equicord:keydown", &plain), Some(Verdict::Drop)));
     rig.after("equicord:keydown", &plain);
+    rig.after("equicord:keyup", &plain.replace("\"ctrl\":true", "\"ctrl\":false"));
     rig.after(
         "equicord:modifiers",
         r#"{"ctrl":false,"alt":false,"shift":false,"meta":false}"#,

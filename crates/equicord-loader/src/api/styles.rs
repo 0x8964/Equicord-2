@@ -740,7 +740,7 @@ pub fn parse_css_variables_for_mode(css: &str, is_light: bool) -> BTreeMap<Strin
 
     let mut important = BTreeSet::new();
     let mut flush_decl = |raw: &str, (active, page): (bool, bool), vars: &mut BTreeMap<String, String>| {
-        if !active {
+        if !active || !page {
             return;
         }
         let decl = raw.trim();
@@ -750,7 +750,7 @@ pub fn parse_css_variables_for_mode(css: &str, is_light: bool) -> BTreeMap<Strin
         let mut name = name.trim();
         let priority = val.trim() != strip_important(val);
         let val = strip_important(val);
-        if page && matches!(name, "background" | "background-image") && val.contains("url(") {
+        if matches!(name, "background" | "background-image") && val.contains("url(") {
             name = "background-image";
         } else if !name.starts_with("--") {
             return;
@@ -784,8 +784,10 @@ pub fn parse_css_variables_for_mode(css: &str, is_light: bool) -> BTreeMap<Strin
             }
             '{' => {
                 let parent_active = stack.last().is_none_or(|&(active, _)| active);
-                let active = parent_active && selector_matches_mode(&buf, is_light);
-                stack.push((active, styles_the_page(&buf)));
+                let page = styles_the_page(&buf, is_light);
+                let active = parent_active
+                    && (page || buf.trim_start().starts_with('@') && selector_matches_mode(&buf, is_light));
+                stack.push((active, page));
                 buf.clear();
             }
             '}' => {
@@ -807,11 +809,16 @@ pub fn parse_css_variables_for_mode(css: &str, is_light: bool) -> BTreeMap<Strin
     vars
 }
 
-fn styles_the_page(selectors: &str) -> bool {
-    selectors
-        .split(',')
-        .map(str::trim)
-        .any(|s| matches!(s, "body" | "html" | ":root" | "#app-mount") || s.starts_with(".theme-") && !s.contains(' '))
+fn styles_the_page(selectors: &str, is_light: bool) -> bool {
+    selectors.split(',').map(str::trim).any(|s| {
+        matches!(s, "*" | "body" | "html" | ":root" | "#app-mount")
+            || (s.starts_with(".theme-")
+                || s.starts_with(":root.theme-")
+                || s.starts_with("html.theme-")
+                || s.starts_with("body.theme-"))
+                && !s.contains([' ', '\n', '\t', '>', '+', '~'])
+                && selector_matches_mode(s, is_light)
+    })
 }
 
 fn rgb_to_hsla(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
@@ -1483,7 +1490,8 @@ fn scan_font_stylesheet(
         }
         let selector = &bytes[start..*index];
         *index += 1;
-        if selector_is_universal(selector) {
+        if selector_is_universal(selector) || std::str::from_utf8(selector).is_ok_and(|s| styles_the_page(s, is_light))
+        {
             scan_font_declarations(bytes, index, found);
         } else {
             skip_css_block(bytes, index);
@@ -1992,6 +2000,22 @@ mod tests {
         assert_eq!(pal.font_code, None);
         let declared = declared_ui_font_value(css).expect("universal font-family");
         assert_eq!(first_custom_family(&declared).as_deref(), Some("Tilt Neon"));
+    }
+
+    #[test]
+    fn surface_variables_and_inactive_mode_selectors_do_not_override_the_page() {
+        let css = r#"
+            :root { --font-primary: Inter; --text-normal: #123456; }
+            #channel-header { --font-primary: Local !important; --text-normal: #ffffff; }
+            .theme-light, #sidebar-nav { --font-primary: Light; font-family: Light; }
+            @media (prefers-color-scheme: dark) { .theme-dark { font-family: Dark; } }
+        "#;
+        let dark = parse_css_variables_for_mode(css, false);
+        assert_eq!(dark["--font-primary"], "Inter");
+        assert_eq!(dark["--text-normal"], "#123456");
+        assert_eq!(parse_css_variables_for_mode(css, true)["--font-primary"], "Light");
+        assert_eq!(declared_ui_font_for_mode(css, true).as_deref(), Some("Light"));
+        assert_eq!(declared_ui_font_for_mode(css, false).as_deref(), Some("Dark"));
     }
 
     #[test]

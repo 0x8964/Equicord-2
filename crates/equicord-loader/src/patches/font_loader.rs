@@ -49,8 +49,8 @@ static FONT_ALLOC: AtomicUsize = AtomicUsize::new(0);
 static FONT_PENDING: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static FONT_PENDING_READY: AtomicBool = AtomicBool::new(false);
 static TEXT_SYSTEM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static APPLIED_UI: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
-static APPLIED_CODE: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
+static PREVIOUS_UI: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
+static PREVIOUS_CODE: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
 static THEME_FONT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SETTINGS_LISTENER: AtomicBool = AtomicBool::new(false);
 static CAPTURE_ARGUMENT: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -1001,17 +1001,18 @@ fn sync_font_loader_state() {
             None => slot.store(std::ptr::null_mut(), Ordering::Release),
         }
     }
+    let after = slots.map(|slot| slot.load(Ordering::Acquire));
+    for (index, previous) in [&PREVIOUS_UI, &PREVIOUS_CODE].into_iter().enumerate() {
+        if before[index] != after[index] {
+            previous.store(before[index], Ordering::Release);
+        }
+    }
     refresh_theme_font_active();
     let (text_system, add_fonts) = (
         TEXT_SYSTEM.load(Ordering::Acquire),
         FONT_ADD_FONTS.load(Ordering::Acquire),
     );
-    if text_system.is_null()
-        || add_fonts == 0
-        || (!ui_changed
-            && !code_changed
-            && !aliases_changed
-            && before == slots.map(|slot| slot.load(Ordering::Acquire)))
+    if text_system.is_null() || add_fonts == 0 || (!ui_changed && !code_changed && !aliases_changed && before == after)
     {
         return;
     }
@@ -1276,17 +1277,17 @@ fn replacement<'a>(family: &str, plan: &FamilyPlan<'a>) -> Option<&'a str> {
     {
         return None;
     }
-    if plan.last_ui.is_some_and(|last| family == last) && plan.ui.is_none() {
-        return Some("gg sans");
-    }
-    if plan.last_code.is_some_and(|last| family == last) && plan.code.is_none() {
-        return Some("gg sans mono");
+    if plan.last_code.is_some_and(|last| family.eq_ignore_ascii_case(last)) && !is_ui_font(family) {
+        return Some(plan.code.unwrap_or("gg sans mono"));
     }
     if is_code_font(family) {
-        return plan.code.filter(|next| !next.eq_ignore_ascii_case(family));
+        return plan.code;
+    }
+    if plan.last_ui.is_some_and(|last| family.eq_ignore_ascii_case(last)) {
+        return Some(plan.ui.unwrap_or("gg sans"));
     }
     if is_ui_font(family) {
-        return plan.ui.filter(|next| !next.eq_ignore_ascii_case(family));
+        return plan.ui;
     }
     None
 }
@@ -1305,8 +1306,8 @@ fn current_plan() -> FamilyPlan<'static> {
     FamilyPlan {
         ui: load_published(&FONT_LOADER_FAMILY),
         code: load_published(&FONT_LOADER_CODE_FAMILY),
-        last_ui: load_published(&APPLIED_UI),
-        last_code: load_published(&APPLIED_CODE),
+        last_ui: load_published(&PREVIOUS_UI),
+        last_code: load_published(&PREVIOUS_CODE),
     }
 }
 
@@ -1314,8 +1315,8 @@ fn refresh_theme_font_active() {
     let active = [
         &FONT_LOADER_FAMILY,
         &FONT_LOADER_CODE_FAMILY,
-        &APPLIED_UI,
-        &APPLIED_CODE,
+        &PREVIOUS_UI,
+        &PREVIOUS_CODE,
     ]
     .iter()
     .any(|slot| !slot.load(Ordering::Acquire).is_null());
@@ -1358,20 +1359,6 @@ fn readable_family_in_detour(raw: &[u8; 24]) -> Option<&str> {
     readable_family(raw)
 }
 
-fn remember_applied(next: &str, plan: &FamilyPlan<'_>) {
-    if plan.ui.is_some_and(|ui| next == ui) {
-        APPLIED_UI.store(FONT_LOADER_FAMILY.load(Ordering::Acquire), Ordering::Release);
-    } else if next == "gg sans" {
-        APPLIED_UI.store(std::ptr::null_mut(), Ordering::Release);
-    }
-    if plan.code.is_some_and(|code| next == code) {
-        APPLIED_CODE.store(FONT_LOADER_CODE_FAMILY.load(Ordering::Acquire), Ordering::Release);
-    } else if next == "gg sans mono" {
-        APPLIED_CODE.store(std::ptr::null_mut(), Ordering::Release);
-    }
-    refresh_theme_font_active();
-}
-
 /// Write the theme family into one computed `TextStyle` when that field is a 24-byte `SharedString`.
 pub(crate) fn apply_computed_font(style: *mut u8, offset: usize) {
     if style.is_null() || !THEME_FONT_ACTIVE.load(Ordering::Acquire) || theme_fonts_disabled() {
@@ -1402,7 +1389,6 @@ pub(crate) fn apply_computed_font(style: *mut u8, offset: usize) {
     // SAFETY: same field as the read. Inline/static storage owns no allocation, so replacing a static
     // name does not free it. Arc families never reach this write.
     unsafe { style.add(offset).cast::<[u8; 24]>().write_unaligned(shared) };
-    remember_applied(next, &plan);
 }
 
 fn resolve_alias_or_self(family: &str) -> Cow<'_, str> {
@@ -1517,16 +1503,15 @@ extern "C-unwind" fn resolve_font_detour(text_system: *const c_void, font: *cons
                 .find(|&primary| primary == family)
         })?;
         let stack = stack_for_replacement(next, &plan);
-        Some((next, stack, plan))
+        Some((next, stack))
     })
     .ok()
     .flatten();
-    if let Some((next, stack, plan)) = planned {
+    if let Some((next, stack)) = planned {
         let single = [next];
         let candidates = stack.as_deref().unwrap_or(&single);
         // SAFETY: the caller's borrow remains live and the trampoline receives only borrowed copies.
         if let Some(result) = unsafe { resolve_candidates(resolve, text_system, font, candidates) } {
-            remember_applied(next, &plan);
             return result;
         }
     }
@@ -1887,36 +1872,18 @@ fn install_enabled(image: &Image) -> String {
     match locate_font_loader(image) {
         Ok(target) => match hookable(image, target) {
             Ok(()) => {
-                let registration = locate_font_registration(image);
-                if let Ok(found) = &registration {
-                    FONT_ADD_FONTS.store(found.add_fonts, Ordering::Release);
-                    FONT_ALLOC.store(found.alloc, Ordering::Release);
-                }
                 // SAFETY: the candidate validator checks the result and argument registers for this ABI.
                 match unsafe { Hook::install(target, resolve_font_detour as *const () as usize, &RESOLVE_FONT_TRAMP) } {
                     Ok(h) => {
                         std::mem::forget(h);
                         INSTALLED.store(true, Ordering::Release);
                         ensure_font_settings_listener();
-                        let registration = registration.map_or_else(
-                            |error| format!("only installed fonts work: {error}"),
-                            |found| {
-                                format!(
-                                    "downloaded fonts go through TextSystem::add_fonts at {:#x}",
-                                    found.add_fonts - image.base
-                                )
-                            },
-                        );
                         format!(
-                            "FontLoader: hooked TextSystem::resolve_font at {:#x}, {registration}",
+                            "FontLoader: hooked TextSystem::resolve_font at {:#x}",
                             target - image.base
                         )
                     }
-                    Err(error) => {
-                        FONT_ADD_FONTS.store(0, Ordering::Release);
-                        FONT_ALLOC.store(0, Ordering::Release);
-                        format!("FontLoader: hook failed: {error}")
-                    }
+                    Err(error) => format!("FontLoader: hook failed: {error}"),
                 }
             }
             Err(refusal) => refusal,
@@ -2089,6 +2056,20 @@ mod tests {
         assert_eq!(replacement("Tilt Neon", &cleared), Some("gg sans"));
         assert_eq!(replacement("JetBrains Mono", &cleared), Some("gg sans mono"));
         assert_eq!(replacement("gg sans", &cleared), None);
+    }
+
+    #[test]
+    fn cached_custom_families_follow_a_theme_change_across_multiple_surfaces() {
+        let plan = FamilyPlan {
+            ui: Some("Tilt Neon"),
+            code: Some("Lilex"),
+            last_ui: Some("Other UI"),
+            last_code: Some("Other Mono"),
+        };
+        assert_eq!(replacement("other ui", &plan), Some("Tilt Neon"));
+        assert_eq!(replacement("Other Mono", &plan), Some("Lilex"));
+        assert_eq!(replacement("Other UI", &plan), Some("Tilt Neon"));
+        assert_eq!(replacement("Unrelated", &plan), None);
     }
 
     #[test]
