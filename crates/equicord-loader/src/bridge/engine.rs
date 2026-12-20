@@ -79,6 +79,7 @@ pub struct Engine {
     shared: Rc<Shared>,
     runtime: Runtime,
     prelude_bytecode: Option<PreludeBytecode>,
+    slow_reports: u8,
 }
 
 fn leak(text: &str) -> &'static str {
@@ -929,6 +930,7 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                     payload["target"].as_str().filter(|s| !s.is_empty()),
                 ),
                 "counts" => crate::plugin_api::extensions::counts(),
+                "userAreaFallback" => json!(crate::plugin_api::user_area::needs_header_fallback()),
                 "addNicknameIcon" => {
                     let priority = match payload["priority"].as_str() {
                         Some("Infinity") => f64::INFINITY,
@@ -1307,6 +1309,7 @@ impl Engine {
             loaded: Vec::new(),
             runtime,
             prelude_bytecode,
+            slow_reports: 0,
             shared,
         })
     }
@@ -1375,7 +1378,7 @@ impl Engine {
     }
 
     pub fn active_count(&self) -> usize {
-        self.loaded.iter().filter(|l| l.live.is_some()).count()
+        self.loaded.iter().filter(|l| l.running).count()
     }
 
     pub fn trim_memory(&self) {
@@ -1788,20 +1791,31 @@ impl Engine {
         } else {
             None
         };
+        let names = [Some(event), wildcard]
+            .into_iter()
+            .flatten()
+            .filter_map(listed)
+            .flatten()
+            .map(String::as_str)
+            .collect::<HashSet<_>>();
+        if names.is_empty() {
+            return Vec::new();
+        }
         self.loaded
             .iter()
             .enumerate()
-            .filter(|(_, loaded)| {
-                loaded.running
-                    && [Some(event), wildcard]
-                        .into_iter()
-                        .flatten()
-                        .filter_map(listed)
-                        .flatten()
-                        .any(|name| name == loaded.plugin.name)
-            })
+            .filter(|(_, loaded)| loaded.running && names.contains(loaded.plugin.name))
             .map(|(index, _)| index)
             .collect()
+    }
+
+    fn report_latency(&mut self, event: &str, stage: &str, elapsed: Duration) {
+        if elapsed < Duration::from_millis(20) || self.slow_reports >= 16 {
+            return;
+        }
+        self.slow_reports += 1;
+        let event: String = event.chars().take(80).collect();
+        log(&format!("gateway: {event} {stage} took {} ms", elapsed.as_millis()));
     }
 
     fn before(&mut self, event: &str, data: String, deadline: Instant) -> Verdict {
@@ -1812,6 +1826,8 @@ impl Engine {
             if left.is_zero() {
                 break;
             }
+            let started = Instant::now();
+            let name = self.loaded[index].plugin.name;
             let result = self.call(index, left, |_, bridge| {
                 let value: JsValue = bridge.get::<_, Function>("before")?.call((event, data.as_str()))?;
                 if value.as_bool() == Some(false) {
@@ -1822,6 +1838,7 @@ impl Engine {
                     None => Ok(Verdict::Pass),
                 }
             });
+            self.report_latency(event, name, started.elapsed());
             match result {
                 Some(Verdict::Drop) => return Verdict::Drop,
                 Some(Verdict::Replace(next)) => {
@@ -1911,18 +1928,24 @@ impl Engine {
                 deadline,
                 reply,
             } => {
-                if Instant::now() < deadline {
+                let arrived = Instant::now();
+                let queued = super::before_limit(&event).saturating_sub(deadline.saturating_duration_since(arrived));
+                if arrived < deadline {
                     let verdict = self.before(&event, data, deadline);
                     let _ = reply.try_send(verdict);
                 }
+                self.report_latency(&event, "queue", queued);
             }
             Task::After { event, data } => {
                 for index in self.listeners("after", &event) {
+                    let started = Instant::now();
+                    let name = self.loaded[index].plugin.name;
                     self.call(index, TASK_LIMIT, |_, bridge| {
                         bridge
                             .get::<_, Function>("after")?
                             .call::<_, ()>((event.as_str(), data.as_str()))
                     });
+                    self.report_latency(&event, name, started.elapsed());
                 }
             }
             Task::Alive => {}

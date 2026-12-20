@@ -40,11 +40,13 @@ thread_local! {
     static ANCESTORS: RefCell<Vec<Element>> = const { RefCell::new(Vec::new()) };
 }
 
+#[derive(Clone)]
 struct Element {
     identity: usize,
     id: String,
     attributes: Variables,
     inline: Variables,
+    inherited: BTreeMap<String, style::Value>,
     state: State,
     prepaint_hover: Option<bool>,
     pointer_events: Option<bool>,
@@ -164,6 +166,7 @@ pub(super) fn enter(identity: usize, id: &str) -> ElementScope {
             id: id.to_owned(),
             attributes,
             inline,
+            inherited: BTreeMap::new(),
             state: State::default(),
             prepaint_hover: None,
             pointer_events: None,
@@ -843,15 +846,34 @@ pub(crate) fn refresh(revision: u64) {
     let hovers = |rule: &Rule| rule.selector.uses(hover);
     let needs_focus = all_rules().any(|rule| rule.selector.uses(focus));
     let declarations = || sheet.rules.iter().flat_map(|rule| &rule.declarations);
+    for declaration in declarations().filter(|d| d.property == "font-family") {
+        let resolved;
+        let stack = match &declaration.value {
+            DeclarationValue::Property(PropertyValue::Native(style::Value::FontFamily(stack))) => stack,
+            DeclarationValue::Property(PropertyValue::Deferred(value)) => {
+                resolved = PropertyValue::resolve("font-family", resolve_css_vars(&sheet.root, value, 16).trim());
+                let Some(PropertyValue::Native(style::Value::FontFamily(stack))) = &resolved else {
+                    continue;
+                };
+                stack
+            }
+            _ => continue,
+        };
+        for family in stack {
+            crate::patches::font_loader::ensure_css_font_registered(family);
+        }
+    }
     let places = |declaration: &Declaration| matches!(declaration.property.as_str(), "transform" | "position");
     let needs_hover = all_rules().any(hovers);
     let hover_requires_attributes =
         needs_hover && all_rules().all(|rule| rule.selector.pseudo_requires_attributes(hover));
     let focus_requires_attributes =
         needs_focus && all_rules().all(|rule| rule.selector.pseudo_requires_attributes(focus));
+    let has_inherited = declarations().any(|declaration| style::is_inherited_property(&declaration.property));
     let needs_ancestry = scoped_variables
         || hover_requires_attributes
         || focus_requires_attributes
+        || has_inherited
         || all_rules().any(|rule| !rule.selector.ancestors.is_empty());
     let has_placement = declarations().any(places);
     let is_transition = |declaration: &Declaration| {
@@ -934,9 +956,26 @@ fn apply_cascade(
     sheet: &Stylesheet,
     target: &StyleMatch<'_>,
     inline: &[&SurfaceStyle],
-    apply: impl FnMut(&str, style::Value),
-) {
-    let mut resolve = property_resolver(sheet, target, apply);
+    mut apply: impl FnMut(&str, style::Value),
+) -> BTreeMap<String, style::Value> {
+    let parent_inherited = target.ancestors.last().map(|ancestor| &ancestor.inherited);
+    let mut resolved_inherited = parent_inherited.cloned().unwrap_or_default();
+    let mut emit = |name: &str, value: style::Value| {
+        if !style::is_inherited_property(name) {
+            apply(name, value);
+            return;
+        }
+        if value == style::Value::Inherited {
+            if let Some(inherited) = parent_inherited.and_then(|map| map.get(name)) {
+                resolved_inherited.insert(name.to_owned(), inherited.clone());
+            } else {
+                resolved_inherited.remove(name);
+            }
+        } else {
+            resolved_inherited.insert(name.to_owned(), value);
+        }
+    };
+    let mut resolve = property_resolver(sheet, target, &mut emit);
     sheet.matching_rules(target, false, &mut resolve);
     for style in inline {
         for (name, value) in &style.properties {
@@ -944,6 +983,10 @@ fn apply_cascade(
         }
     }
     sheet.matching_rules(target, true, resolve);
+    for (name, value) in &resolved_inherited {
+        apply(name, value.clone());
+    }
+    resolved_inherited
 }
 
 #[cfg(test)]
@@ -1240,7 +1283,9 @@ pub(super) fn apply(identity: usize, id: &str, state: State, mut apply: impl FnM
             if styles.is_empty()
                 && !styles_ids()
                 && attributes.is_empty()
-                && !ancestors.iter().any(|element| !element.attributes.is_empty())
+                && !ancestors
+                    .iter()
+                    .any(|element| !element.attributes.is_empty() || !element.inherited.is_empty())
             {
                 return;
             }
@@ -1251,12 +1296,15 @@ pub(super) fn apply(identity: usize, id: &str, state: State, mut apply: impl FnM
                 state,
                 ancestors,
             };
-            apply_cascade(
+            let inherited = apply_cascade(
                 &STYLESHEET.read().unwrap_or_else(|error| error.into_inner()),
                 &target,
                 styles,
                 &mut apply,
             );
+            if let Some(index) = current {
+                path[index].inherited = inherited;
+            }
             #[cfg(all(windows, target_arch = "x86_64"))]
             if id == "account-row"
                 && (attributes.contains_key("data-vc-collapsible-ui-account-foreground")
@@ -1453,6 +1501,7 @@ fn selector_ancestry_keeps_child_boundaries_and_considers_farther_matches() {
         id: id.to_owned(),
         attributes,
         inline: Variables::new(),
+        inherited: BTreeMap::new(),
         state: State::default(),
         prepaint_hover: None,
         pointer_events: None,
@@ -1513,6 +1562,7 @@ fn hover_rules_require_native_hover_on_the_selected_element() {
         id: "workspace".into(),
         attributes: BTreeMap::from([("data-layout".into(), "".into())]),
         inline: Variables::new(),
+        inherited: BTreeMap::new(),
         state: State::default(),
         prepaint_hover: None,
         pointer_events: None,
@@ -1546,7 +1596,7 @@ fn hover_rules_require_native_hover_on_the_selected_element() {
 fn surface_css_custom_properties_follow_their_declaring_surface() {
     let sheet = compile(
         r#"
-        :root { --Open-Size: 60px; --spacing: 8px !important; }
+        :root { --Open-Size: 60px; --spacing: 8px !important; --panel-font: "Tilt Neon"; }
         :root { --spacing: 2px; }
         [data-panel] {
             --Open-Size: 32px;
@@ -1559,6 +1609,7 @@ fn surface_css_custom_properties_follow_their_declaring_surface() {
             --unset-on-child: initial;
             width: var(--peek);
             height: var(--Open-Size);
+            font-family: var(--panel-font, sans-serif);
             min-width: var(--unset-on-child, var(--spacing));
             max-width: var(--unknown);
         }
@@ -1570,6 +1621,7 @@ fn surface_css_custom_properties_follow_their_declaring_surface() {
         id: "channel-list".into(),
         attributes: BTreeMap::from([("data-panel".into(), "".into())]),
         inline: Variables::new(),
+        inherited: BTreeMap::new(),
         state: State::default(),
         prepaint_hover: None,
         pointer_events: None,
@@ -1592,6 +1644,10 @@ fn surface_css_custom_properties_follow_their_declaring_surface() {
         );
         assert_eq!(values.get("width").cloned(), style::parse("width", expected_width));
         assert_eq!(values.get("height").cloned(), style::parse("height", "48px"));
+        assert_eq!(
+            values.get("font-family").cloned(),
+            style::parse("font-family", "\"Tilt Neon\"")
+        );
         assert_eq!(values.get("min-width").cloned(), style::parse("min-width", "8px"));
         assert!(!values.contains_key("max-width"));
     }
@@ -1617,6 +1673,7 @@ fn surface_css_focus_within_composes_with_hover_and_selector_lists() {
         id: "panel".into(),
         attributes: BTreeMap::from([("data-panel".into(), "".into())]),
         inline: Variables::new(),
+        inherited: BTreeMap::new(),
         state: State::default(),
         prepaint_hover: None,
         pointer_events: None,
@@ -1697,6 +1754,7 @@ fn surface_css_inline_custom_properties_cascade_across_providers_and_children() 
             id: panel.id.into(),
             attributes: attributes.clone(),
             inline,
+            inherited: BTreeMap::new(),
             state: State::default(),
             prepaint_hover: None,
             pointer_events: None,
@@ -1839,6 +1897,7 @@ fn surface_pointer_events_inherit_and_explicit_auto_restores_hit_testing() {
         id: id.into(),
         attributes,
         inline: Variables::new(),
+        inherited: BTreeMap::new(),
         state: State::default(),
         prepaint_hover: None,
         pointer_events: None,
@@ -1941,6 +2000,7 @@ fn surface_css_names_elements_by_id_without_plugin_attributes() {
         id: "chat-pane".into(),
         attributes: Variables::new(),
         inline: Variables::new(),
+        inherited: BTreeMap::new(),
         state: State::default(),
         prepaint_hover: None,
         pointer_events: None,
@@ -1949,4 +2009,137 @@ fn surface_css_names_elements_by_id_without_plugin_attributes() {
     assert_eq!(styled("rail-home", &[]), ["opacity", "background-image"]);
     assert_eq!(styled("", &pane), ["background"]);
     assert!(styled("rail-guild", &[]).is_empty());
+}
+
+#[test]
+fn ancestor_font_inheritance_and_keyword_semantics() {
+    let sheet = compile(
+        r#"
+        #sidebar-nav {
+            font-family: 'Tilt Neon', system-ui, sans-serif;
+            font-size: 15px;
+            font-weight: 500;
+            font-style: italic;
+            line-height: 1.4;
+        }
+        #channels { font-weight: 600; }
+        #channel-item { font-style: inherit; }
+        #channel-name { font-weight: unset; font-size: initial; }
+        #category-header { font-family: 'JetBrains Mono', monospace; font-style: normal; }
+        #voice-panel { font-family: inherit; }
+        #account-row { font-size: 13px !important; }
+        #account-row { font-size: 20px; }
+        #standalone { font-weight: bold; font-weight: inherit; }
+    "#,
+    );
+    let eval = |id: &str, ancestors: &[Element]| -> (BTreeMap<String, style::Value>, Element) {
+        let target = StyleMatch {
+            id,
+            attributes: &Variables::new(),
+            inline: &Variables::new(),
+            state: State::default(),
+            ancestors,
+        };
+        let mut applied = BTreeMap::new();
+        let inherited = apply_cascade(&sheet, &target, &[], |name, value| {
+            applied.insert(name.to_owned(), value);
+        });
+        let elem = Element {
+            identity: 0,
+            id: id.into(),
+            attributes: Variables::new(),
+            inline: Variables::new(),
+            inherited,
+            state: State::default(),
+            prepaint_hover: None,
+            pointer_events: None,
+            own: false,
+        };
+        (applied, elem)
+    };
+
+    assert!(eval("standalone", &[]).0.is_empty());
+    let (_, sidebar) = eval("sidebar-nav", &[]);
+    let (_, channels) = eval("channels", &[sidebar]);
+    let (item_applied, item) = eval("channel-item", std::slice::from_ref(&channels));
+    assert_eq!(
+        item_applied.get("font-family"),
+        style::parse("font-family", "'Tilt Neon', system-ui, sans-serif").as_ref()
+    );
+    assert_eq!(item_applied.get("font-weight"), Some(&style::Value::Scalar(1, 600.0)));
+    assert_eq!(item_applied.get("font-style"), Some(&style::Value::Enum(1)));
+    assert_eq!(item_applied.get("line-height"), Some(&style::Value::Scalar(2, 1.4)));
+
+    let (name_applied, _) = eval("channel-name", &[channels.clone(), item]);
+    assert_eq!(name_applied.get("font-weight"), Some(&style::Value::Scalar(1, 600.0)));
+    assert_eq!(name_applied.get("font-size"), Some(&style::Value::Scalar(0, 16.0)));
+
+    let (category_applied, _) = eval("category-header", std::slice::from_ref(&channels));
+    assert_eq!(
+        category_applied.get("font-family"),
+        style::parse("font-family", "'JetBrains Mono', monospace").as_ref()
+    );
+    assert_eq!(category_applied.get("font-style"), Some(&style::Value::Enum(0)));
+
+    let (voice_applied, _) = eval("voice-panel", &[channels]);
+    assert_eq!(
+        voice_applied.get("font-family"),
+        style::parse("font-family", "'Tilt Neon', system-ui, sans-serif").as_ref()
+    );
+
+    let (account_applied, _) = eval("account-row", &[]);
+    assert_eq!(account_applied.get("font-size"), Some(&style::Value::Scalar(0, 13.0)));
+}
+
+#[test]
+fn native_computed_style_writes_channel_voice_and_account_typography() {
+    let fields = super::surface_style_layout::ComputedFields {
+        foreground: None,
+        background: 0,
+        border_color: 0,
+        opacity: 0,
+        font_size: Some(24),
+        font_weight: Some(32),
+        font_family: Some(40),
+        font_style: Some(64),
+        line_height: Some(68),
+        letter_spacing: None,
+        display: None,
+        position: None,
+        sizes: [None; 7],
+        inset: [None; 4],
+        padding: [None; 4],
+        gap: [None; 2],
+        borders: [None; 4],
+        radii: [None; 4],
+        flex_factors: [None; 2],
+        flex_wrap: None,
+        overflow: [None; 2],
+        alignment: [None; 2],
+        box_shadow: None,
+    };
+    let sheet = compile(
+        r#"
+        #channels { font-family: "Tilt Neon", sans-serif; line-height: 1.35; }
+        #voice-panel { font-family: "Tilt Neon"; font-weight: 600; font-style: italic; }
+        #account-row { font-family: "Tilt Neon"; font-size: 14px; }
+    "#,
+    );
+    let mut style_buf = [0u8; 80];
+    let target = StyleMatch {
+        id: "voice-panel",
+        attributes: &Variables::new(),
+        inline: &Variables::new(),
+        state: State::default(),
+        ancestors: &[],
+    };
+    apply_cascade(&sheet, &target, &[], |name, value| {
+        // SAFETY: `style_buf` reserves all offsets listed in `fields`.
+        unsafe { style::apply(style_buf.as_mut_ptr(), &fields, name, value) };
+    });
+    assert_eq!(style_buf[40], 9);
+    assert_eq!(&style_buf[41..50], b"Tilt Neon");
+    assert_eq!(style_buf[64], 1);
+    assert_eq!(u32::from_le_bytes(style_buf[32..36].try_into().unwrap()), 1);
+    assert_eq!(f32::from_le_bytes(style_buf[36..40].try_into().unwrap()), 600.0);
 }

@@ -1,5 +1,6 @@
 import { definePluginSettings } from "@api/Settings";
 import { Devs, EquicordDevs } from "@utils/constants";
+import { typingIndicator } from "@utils/typingIndicator";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
@@ -34,4 +35,11 @@ definePlugin({
     isVencord: true,
     isModified: true,
     settings,
+    ...typingIndicator(() => ({
+        currentOnly: true,
+        current: true,
+        self: settings.store.amITyping,
+        avatars: settings.store.showAvatars,
+        names: settings.store.alternativeFormatting,
+    })),
 });

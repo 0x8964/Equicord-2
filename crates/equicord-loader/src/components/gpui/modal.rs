@@ -2748,6 +2748,9 @@ fn prepare_views(image: &Image, api: usize, into_any: usize) -> Result<Views, St
     };
     let mut opens = find_open_slots(b"discord_desktop_user_settings::nav::dm_settings_upsell::DmSettingsUpsellDialog");
     if opens.is_empty() {
+        opens = find_open_slots(b"discord_desktop_user_settings_view::nav::dm_settings_upsell::DmSettingsUpsellDialog");
+    }
+    if opens.is_empty() {
         opens = find_open_slots(b"discord_desktop_user_settings::nav::download_apps::DownloadAppsModal");
     }
     let [open] = opens[..] else {

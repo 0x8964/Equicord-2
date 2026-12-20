@@ -365,7 +365,6 @@ fn on_attach() {
             timings.run(StartupStep::Settings, || match &settings {
                 Some(Ok(installed)) => {
                     log(&installed.status);
-                    patches::font_loader::start();
                     crate::plugin_api::badges::recognition::start();
                     api::styles::sync_online_themes_async();
                     components::settings::tabs::updater::start();
@@ -376,6 +375,7 @@ fn on_attach() {
             });
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if host.is_some() {
+                patches::font_loader::start();
                 api::styles::start_watcher();
             }
             #[cfg(not(target_os = "linux"))]

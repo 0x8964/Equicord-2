@@ -944,15 +944,35 @@ const settings = definePluginSettings({
     },
 });
 
-function handleDeleteId(id: string, channelId?: string): void {
-    if (loggedDeletedIds.has(id)) return;
+const pendingDeletes = new Map<string, CachedMsg>();
+let deleteTimer: ReturnType<typeof setTimeout> | undefined;
+
+function captureDelete(id: string, channelId?: string): void {
+    if (loggedDeletedIds.has(id) || pendingDeletes.has(id) || pendingDeletes.size >= 4000) return;
     let prev = recentCache.get(id);
     if (!prev && channelId) {
         const fromStore = MessageStore.getMessage(channelId, id);
         if (fromStore) prev = extractCachedFromRaw(fromStore);
     }
     if (!prev) return;
-    if (shouldIgnore(prev, prev.mentionsMe)) return;
+    pendingDeletes.set(id, { ...prev });
+    // Local deletes and events consumed by another plugin can have no after callback.
+    deleteTimer ??= setTimeout(flushDeletes, 0);
+}
+
+function flushDeletes(): void {
+    if (deleteTimer !== undefined) clearTimeout(deleteTimer);
+    deleteTimer = undefined;
+    if (!pendingDeletes.size) return;
+    const entries: LoggedEntry[] = [];
+    for (const [id, prev] of pendingDeletes) {
+        pendingDeletes.delete(id);
+        if (!shouldIgnore(prev, prev.mentionsMe)) recordDelete(id, prev, entries);
+    }
+    if (entries.length && settings.store.saveMessages) saveLogs(getLogs().concat(entries));
+}
+
+function recordDelete(id: string, prev: CachedMsg, entries: LoggedEntry[]): void {
     loggedDeletedIds.add(id);
     if (loggedDeletedIds.size > 4000) {
         const oldest = loggedDeletedIds.values().next().value;
@@ -960,7 +980,7 @@ function handleDeleteId(id: string, channelId?: string): void {
     }
 
     const savedAttachments = filterAllowedAttachments(prev.attachments);
-    appendLog({
+    entries.push({
         id,
         channelId: prev.channelId,
         guildId: prev.guildId,
@@ -1214,6 +1234,7 @@ definePlugin({
     },
 
     stop() {
+        flushDeletes();
         recentCache.clear();
         loggedDeletedIds.clear();
         currentChannelId = null;
@@ -1242,18 +1263,18 @@ definePlugin({
         MESSAGE_DELETE(data: Record<string, any>) {
             const id = data?.id ? String(data.id) : "";
             const channelId = typeof data?.channel_id === "string" ? data.channel_id : undefined;
-            if (id) handleDeleteId(id, channelId);
+            if (id) captureDelete(id, channelId);
             // Never drop here; base MessageLogger owns drop vs pass.
         },
         "equicord:local-message-delete"(data: { id?: string; channelId?: string }) {
             if (typeof data?.id === "string") {
-                handleDeleteId(data.id, data.channelId);
+                captureDelete(data.id, data.channelId);
             }
         },
         MESSAGE_DELETE_BULK(data: { ids?: string[]; channel_id?: string }) {
             if (!Array.isArray(data?.ids)) return;
             for (const id of data.ids) {
-                if (typeof id === "string") handleDeleteId(id, data.channel_id);
+                if (typeof id === "string") captureDelete(id, data.channel_id);
             }
         },
     },
@@ -1325,13 +1346,15 @@ definePlugin({
         MESSAGE_DELETE(data: Record<string, any>) {
             const id = data?.id ? String(data.id) : "";
             const channelId = typeof data?.channel_id === "string" ? data.channel_id : undefined;
-            if (id) handleDeleteId(id, channelId);
+            if (id) captureDelete(id, channelId);
+            flushDeletes();
         },
         MESSAGE_DELETE_BULK(data: { ids?: string[]; channel_id?: string }) {
             if (!Array.isArray(data?.ids)) return;
             for (const id of data.ids) {
-                if (typeof id === "string") handleDeleteId(id, data.channel_id);
+                if (typeof id === "string") captureDelete(id, data.channel_id);
             }
+            flushDeletes();
         },
     },
 });

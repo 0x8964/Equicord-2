@@ -127,6 +127,10 @@ unsafe fn apply_style(
     if out.is_null() || inter.is_null() {
         return;
     }
+    if let Some(offset) = sites.fields.font_family {
+        crate::patches::font_loader::apply_computed_font(out, offset);
+    }
+    crate::patches::font_loader::flush_pending_fonts();
     // SAFETY: the native resolver returned its initialized Style and still
     // borrows Interactivity. The locator verified both native layouts.
     unsafe {

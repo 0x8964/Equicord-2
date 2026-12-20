@@ -73,6 +73,18 @@ const PRESETS: [ThemePreset; 6] = [
     },
 ];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FontFaceSource {
+    Remote(String),
+    Local(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFaceRule {
+    pub family: String,
+    pub sources: Vec<FontFaceSource>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ThemePalette {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -88,8 +100,13 @@ pub struct ThemePalette {
     pub muted_rgb: Option<[f32; 3]>,
     /// Every variable holding a colour, by name without the dashes, as RGBA.
     pub tokens: Vec<(String, u32)>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub font_ui: Option<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub font_code: Option<String>,
+    pub font_ui_stack: Vec<String>,
+    pub font_code_stack: Vec<String>,
+    pub font_faces: Vec<FontFaceRule>,
     pub background_image: Option<String>,
 }
 
@@ -721,7 +738,8 @@ pub fn parse_css_variables_for_mode(css: &str, is_light: bool) -> BTreeMap<Strin
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
 
-    let flush_decl = |raw: &str, (active, page): (bool, bool), vars: &mut BTreeMap<String, String>| {
+    let mut important = BTreeSet::new();
+    let mut flush_decl = |raw: &str, (active, page): (bool, bool), vars: &mut BTreeMap<String, String>| {
         if !active {
             return;
         }
@@ -730,6 +748,7 @@ pub fn parse_css_variables_for_mode(css: &str, is_light: bool) -> BTreeMap<Strin
             return;
         };
         let mut name = name.trim();
+        let priority = val.trim() != strip_important(val);
         let val = strip_important(val);
         if page && matches!(name, "background" | "background-image") && val.contains("url(") {
             name = "background-image";
@@ -737,6 +756,11 @@ pub fn parse_css_variables_for_mode(css: &str, is_light: bool) -> BTreeMap<Strin
             return;
         }
         if !name.is_empty() && !val.is_empty() {
+            if priority {
+                important.insert(name.to_owned());
+            } else if important.contains(name) {
+                return;
+            }
             vars.insert(name.to_owned(), val.to_owned());
         }
     };
@@ -1071,11 +1095,13 @@ pub fn active_palette_for_mode(is_light: bool) -> ThemePalette {
     let vars = parse_css_variables_for_mode(&css, is_light);
     let mut palette = palette_from_vars(vars.clone());
     if palette.font_ui.is_none()
-        && let Some(declared) = declared_ui_font_value(&css)
+        && let Some(declared) = declared_ui_font_for_mode(&css, is_light)
     {
         let resolved = resolve_css_vars(&vars, &declared, 8);
-        palette.font_ui = first_custom_family(&resolved);
+        palette.font_ui_stack = custom_family_stack(&resolved);
+        palette.font_ui = palette.font_ui_stack.first().cloned();
     }
+    palette.font_faces = parse_font_faces(&css, &vars);
     palette
 }
 
@@ -1195,10 +1221,22 @@ fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette {
             Some((name.strip_prefix("--")?.to_owned(), u32::from_be_bytes([r, g, b, a])))
         })
         .collect();
-    let font = |name: &str| {
-        let value = resolve_css_vars(&vars, vars.get(name)?, 8);
-        first_custom_family(&value)
+    let font_stack = |name: &str| -> Vec<String> {
+        let Some(raw) = vars.get(name) else {
+            return Vec::new();
+        };
+        let value = resolve_css_vars(&vars, raw, 8);
+        custom_family_stack(&value)
     };
+    let font_ui_stack = [
+        font_stack("--font-primary"),
+        font_stack("--font-display"),
+        font_stack("--font-headline"),
+    ]
+    .into_iter()
+    .find(|stack| !stack.is_empty())
+    .unwrap_or_default();
+    let font_code_stack = font_stack("--font-code");
     // There is no Discord variable for this, these are the names popular themes use.
     let switched_off = vars
         .get("--background-image")
@@ -1219,10 +1257,11 @@ fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette {
             .map(str::to_owned)
     });
     ThemePalette {
-        font_ui: font("--font-primary")
-            .or_else(|| font("--font-display"))
-            .or_else(|| font("--font-headline")),
-        font_code: font("--font-code"),
+        font_ui: font_ui_stack.first().cloned(),
+        font_code: font_code_stack.first().cloned(),
+        font_ui_stack,
+        font_code_stack,
+        font_faces: Vec::new(),
         background_image,
         bg_rgb: window_bg.map(|(_, rgb)| rgb),
         bg_primary_rgb: bg_primary.map(|(_, rgb)| rgb),
@@ -1252,23 +1291,19 @@ const STOCK_FONT_FAMILIES: [&str; 11] = [
     "unset",
 ];
 
-/// The first family that is not one of Discord's own faces or a CSS generic.
-/// Lowercase Google names are title-cased because the font service is case sensitive.
-fn first_custom_family(value: &str) -> Option<String> {
-    let first = value
-        .split(',')
-        .map(|family| strip_important(family).trim_matches(['"', '\'', ' ']))
-        .find(|family| !family.is_empty())?;
-    if STOCK_FONT_FAMILIES
-        .iter()
-        .any(|stock| first.eq_ignore_ascii_case(stock))
-    {
+fn normalize_family_name(raw: &str) -> Option<String> {
+    let family = strip_important(raw).trim_matches(['"', '\'', ' ']);
+    if family.is_empty() {
         return None;
     }
-    if first.chars().any(char::is_uppercase) {
-        return Some(first.to_owned());
+    if STOCK_FONT_FAMILIES
+        .iter()
+        .any(|stock| family.eq_ignore_ascii_case(stock))
+        || family.chars().any(char::is_uppercase)
+    {
+        return Some(family.to_owned());
     }
-    let words = first.split(' ').map(|word| {
+    let words = family.split(' ').map(|word| {
         let mut letters = word.chars();
         let initial = letters.next().map(|c| c.to_ascii_uppercase());
         initial.into_iter().chain(letters).collect::<String>()
@@ -1276,24 +1311,140 @@ fn first_custom_family(value: &str) -> Option<String> {
     Some(words.collect::<Vec<_>>().join(" "))
 }
 
+/// The ordered family fallback stack when its first entry is not a stock Discord face or CSS generic.
+fn custom_family_stack(value: &str) -> Vec<String> {
+    let mut stack = Vec::new();
+    let mut start = 0usize;
+    let mut quote = None;
+    for (idx, ch) in value.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == ',' => {
+                if let Some(name) = normalize_family_name(&value[start..idx]) {
+                    stack.push(name);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(name) = normalize_family_name(&value[start..]) {
+        stack.push(name);
+    }
+    let Some(first) = stack.first() else {
+        return Vec::new();
+    };
+    if STOCK_FONT_FAMILIES
+        .iter()
+        .any(|stock| first.eq_ignore_ascii_case(stock))
+    {
+        return Vec::new();
+    }
+    stack
+}
+
+#[cfg(test)]
+fn first_custom_family(value: &str) -> Option<String> {
+    custom_family_stack(value).into_iter().next()
+}
+
+fn parse_font_faces(css: &str, vars: &BTreeMap<String, String>) -> Vec<FontFaceRule> {
+    let stripped = strip_comments(css);
+    let mut rules = Vec::new();
+    let mut rest = stripped.as_str();
+    let lower = stripped.to_ascii_lowercase();
+    while let Some(at) = lower[stripped.len() - rest.len()..].find("@font-face") {
+        rest = &rest[at + "@font-face".len()..];
+        let Some(open) = rest.find('{') else {
+            break;
+        };
+        if !rest[..open].trim().is_empty() {
+            rest = &rest[open + 1..];
+            continue;
+        }
+        let body_start = &rest[open + 1..];
+        let Some(close) = body_start.find('}') else {
+            break;
+        };
+        let block = &body_start[..close];
+        rest = &body_start[close + 1..];
+        let mut family = None;
+        let mut sources = Vec::new();
+        for decl in block.split(';') {
+            let Some((name, val)) = decl.split_once(':') else {
+                continue;
+            };
+            let name = name.trim().to_ascii_lowercase();
+            let resolved = resolve_css_vars(vars, val.trim(), 8);
+            if name == "font-family" {
+                family = normalize_family_name(&resolved);
+            } else if name == "src" {
+                for part in resolved.split(',') {
+                    let part = part.trim();
+                    if let Some(at_url) = part.to_ascii_lowercase().find("url(")
+                        && let Some(url) = css_url(&part[at_url..])
+                    {
+                        sources.push(FontFaceSource::Remote(url.to_owned()));
+                    } else if let Some(at_local) = part.to_ascii_lowercase().find("local(") {
+                        let inner = &part[at_local + 6..];
+                        if let Some(end) = inner.find(')') {
+                            let local_name = inner[..end].trim().trim_matches(['"', '\'']).trim();
+                            if !local_name.is_empty() {
+                                sources.push(FontFaceSource::Local(local_name.to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(family) = family
+            && family.len() <= 128
+            && !sources.is_empty()
+            && !rules
+                .iter()
+                .any(|existing: &FontFaceRule| existing.family == family && existing.sources == sources)
+        {
+            sources.truncate(6);
+            rules.push(FontFaceRule { family, sources });
+            if rules.len() == 32 {
+                break;
+            }
+        }
+    }
+    rules
+}
+
 /// `font-family` on `*`, `:root`, `html`, or `body` is a UI-font directive.
 /// Element selectors and `:not(...)` lists are not surface matches; grouping
 /// pseudos are only stripped so `*:not(code)` still counts as universal.
+#[cfg(test)]
 fn declared_ui_font_value(css: &str) -> Option<String> {
-    let bytes = css.as_bytes();
-    let mut index = 0;
-    let mut found = None;
-    scan_font_stylesheet(bytes, &mut index, &mut found);
-    found
+    declared_ui_font_for_mode(css, false)
 }
 
-fn scan_font_stylesheet(bytes: &[u8], index: &mut usize, found: &mut Option<String>) {
+fn declared_ui_font_for_mode(css: &str, is_light: bool) -> Option<String> {
+    let mut index = 0;
+    let mut found = None;
+    scan_font_stylesheet(css.as_bytes(), &mut index, &mut found, is_light, 0);
+    found.map(|(_, value)| value)
+}
+
+fn scan_font_stylesheet(
+    bytes: &[u8],
+    index: &mut usize,
+    found: &mut Option<(bool, String)>,
+    is_light: bool,
+    depth: u8,
+) {
     while *index < bytes.len() {
         skip_css_noise(bytes, index);
         if *index >= bytes.len() || bytes[*index] == b'}' {
             return;
         }
         if bytes[*index] == b'@' {
+            let start = *index;
             while *index < bytes.len() && bytes[*index] != b'{' && bytes[*index] != b';' {
                 if bytes[*index] == b'\'' || bytes[*index] == b'"' {
                     skip_css_string(bytes, index);
@@ -1303,7 +1454,12 @@ fn scan_font_stylesheet(bytes: &[u8], index: &mut usize, found: &mut Option<Stri
             }
             if *index < bytes.len() && bytes[*index] == b'{' {
                 *index += 1;
-                scan_font_stylesheet(bytes, index, found);
+                let rule = std::str::from_utf8(&bytes[start..*index - 1]).unwrap_or_default();
+                if depth >= 16 || !selector_matches_mode(rule, is_light) {
+                    skip_css_block(bytes, index);
+                    continue;
+                }
+                scan_font_stylesheet(bytes, index, found, is_light, depth + 1);
                 if *index < bytes.len() && bytes[*index] == b'}' {
                     *index += 1;
                 }
@@ -1335,7 +1491,7 @@ fn scan_font_stylesheet(bytes: &[u8], index: &mut usize, found: &mut Option<Stri
     }
 }
 
-fn scan_font_declarations(bytes: &[u8], index: &mut usize, found: &mut Option<String>) {
+fn scan_font_declarations(bytes: &[u8], index: &mut usize, found: &mut Option<(bool, String)>) {
     while *index < bytes.len() {
         skip_css_noise(bytes, index);
         if *index >= bytes.len() {
@@ -1361,14 +1517,17 @@ fn scan_font_declarations(bytes: &[u8], index: &mut usize, found: &mut Option<St
             skip_css_block(bytes, index);
             continue;
         }
-        if let Some(value) = chunk.split_once(':').and_then(|(name, value)| {
-            name.trim()
-                .eq_ignore_ascii_case("font-family")
-                .then_some(strip_important(value).trim())
-        }) {
+        if let Some(value) = chunk
+            .split_once(':')
+            .and_then(|(name, value)| name.trim().eq_ignore_ascii_case("font-family").then_some(value.trim()))
+        {
             // Keep the raw list so `var(--font-primary)` still resolves. The caller
             // drops stock and generic families afterwards.
-            *found = Some(value.to_owned());
+            let stripped = strip_important(value);
+            let priority = stripped != value;
+            if !stripped.is_empty() && (priority || !matches!(found, Some((true, _)))) {
+                *found = Some((priority, stripped.to_owned()));
+            }
         }
         if *index < bytes.len() && bytes[*index] == b';' {
             *index += 1;
@@ -1395,7 +1554,7 @@ fn selector_is_universal(selector: &[u8]) -> bool {
         }
     }
     parts.push(&selector[start..]);
-    !parts.is_empty() && parts.iter().copied().all(universal_selector_part)
+    parts.into_iter().any(universal_selector_part)
 }
 
 fn universal_selector_part(part: &str) -> bool {
@@ -1836,6 +1995,22 @@ mod tests {
     }
 
     #[test]
+    fn global_fonts_respect_importance_and_mode_in_mixed_selector_lists() {
+        let css = r#"
+          :root { --face: "Tilt Neon" !important; --face: Other; }
+          body, button, [class*="title"] { font-family: var(--face) !important; }
+          * { font-family: Other; }
+          @media (prefers-color-scheme: light) { body { font-family: Light !important; } }
+        "#;
+        let vars = parse_css_variables_for_mode(css, false);
+        assert_eq!(
+            resolve_css_vars(&vars, &declared_ui_font_for_mode(css, false).unwrap(), 8),
+            "\"Tilt Neon\""
+        );
+        assert_eq!(declared_ui_font_for_mode(css, true).as_deref(), Some("Light"));
+    }
+
+    #[test]
     fn a_universal_font_family_is_a_directive_and_element_selectors_are_not() {
         assert_eq!(
             first_custom_family(
@@ -1908,5 +2083,51 @@ mod tests {
         let pal = palette_from_vars(dark_vars);
         assert!(pal.surface_rgb.is_some());
         assert!(pal.border_rgb.is_some());
+    }
+
+    #[test]
+    fn ordered_font_fallback_stacks_and_nested_var_fallbacks_resolve() {
+        let css = r#"
+            :root {
+                --preferred-font: var(--missing-primary, var(--fallback-primary, 'tilt neon'));
+                --font-primary: var(--preferred-font), "Inter", system-ui, sans-serif;
+                --font-code: var(--missing-code, "JetBrains Mono"), "Fira Code", monospace;
+            }
+        "#;
+        let vars = parse_css_variables_for_mode(css, false);
+        let pal = palette_from_vars(vars);
+        assert_eq!(pal.font_ui_stack, vec!["Tilt Neon", "Inter", "system-ui", "sans-serif"]);
+        assert_eq!(pal.font_code_stack, vec!["JetBrains Mono", "Fira Code", "monospace"]);
+        assert_eq!(pal.font_ui.as_deref(), Some("Tilt Neon"));
+        assert_eq!(pal.font_code.as_deref(), Some("JetBrains Mono"));
+    }
+
+    #[test]
+    fn user_authored_font_face_parses_remote_and_local_sources() {
+        let css = r#"
+            :root { --custom-url: "https://cdn.example.com/fonts/tilt.ttf"; }
+            @font-face {
+                font-family: "Tilt Neon";
+                src: url(var(--custom-url)) format("truetype"), local("Tilt Neon");
+                font-weight: 400;
+            }
+            @font-face {
+                font-family: "LocalAlias";
+                src: local("Segoe UI");
+            }
+        "#;
+        let vars = parse_css_variables_for_mode(css, false);
+        let faces = parse_font_faces(css, &vars);
+        assert_eq!(faces.len(), 2);
+        assert_eq!(faces[0].family, "Tilt Neon");
+        assert_eq!(
+            faces[0].sources,
+            vec![
+                FontFaceSource::Remote("https://cdn.example.com/fonts/tilt.ttf".to_owned()),
+                FontFaceSource::Local("Tilt Neon".to_owned()),
+            ]
+        );
+        assert_eq!(faces[1].family, "LocalAlias");
+        assert_eq!(faces[1].sources, vec![FontFaceSource::Local("Segoe UI".to_owned())]);
     }
 }

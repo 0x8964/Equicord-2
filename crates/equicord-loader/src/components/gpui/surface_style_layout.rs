@@ -16,6 +16,9 @@ pub(super) struct ComputedFields {
     pub(super) font_size: Option<usize>,
     pub(super) font_weight: Option<usize>,
     pub(super) font_family: Option<usize>,
+    pub(super) font_style: Option<usize>,
+    pub(super) line_height: Option<usize>,
+    pub(super) letter_spacing: Option<usize>,
     pub(super) display: Option<usize>,
     pub(super) position: Option<usize>,
     pub(super) sizes: [Option<usize>; 7],
@@ -165,7 +168,7 @@ impl ComputedFields {
         layout: &Layout,
         mapped: impl Fn(usize) -> Option<usize>,
         enum_byte: impl Fn(usize, u8) -> Option<usize>,
-        (foreground, font_size, font_weight): (Option<usize>, Option<usize>, Option<usize>),
+        text: TextComputedFields,
     ) -> Option<Self> {
         let background = mapped(layout.background)?;
         if mapped(layout.background + 16)? != background + 16 {
@@ -173,13 +176,16 @@ impl ComputedFields {
         }
         let length = |field| mapped(field).or_else(|| mapped(field + 4)?.checked_sub(4));
         Some(Self {
-            foreground,
+            foreground: text.foreground,
             background,
             border_color: mapped(layout.border_color + 4)?.checked_sub(4)?,
             opacity: mapped(layout.opacity + 4)?.checked_sub(4)?,
-            font_size,
-            font_weight,
+            font_size: text.font_size,
+            font_weight: text.font_weight,
             font_family: None,
+            font_style: text.font_style,
+            line_height: text.line_height,
+            letter_spacing: text.letter_spacing,
             display: enum_byte(layout.display, u8::MAX),
             position: enum_byte(layout.position, 2),
             sizes: [
@@ -440,13 +446,23 @@ fn copied_offset(copies: &[(usize, usize, usize)], field: usize) -> Option<usize
     destinations.pop_first().filter(|_| destinations.is_empty())
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct TextComputedFields {
+    foreground: Option<usize>,
+    font_size: Option<usize>,
+    font_weight: Option<usize>,
+    font_style: Option<usize>,
+    line_height: Option<usize>,
+    letter_spacing: Option<usize>,
+}
+
 fn arm64_text_fields(
     image: &Image,
     code: &[(usize, Ins)],
     input: u8,
     output: u8,
     layout: &Layout,
-) -> Option<(Option<usize>, Option<usize>, Option<usize>)> {
+) -> Option<TextComputedFields> {
     // The text helper takes the same Style and StyleRefinement pointers.
     // Require all three named payload copies in the same helper.
     let mut matches: BTreeSet<_> = code
@@ -470,11 +486,14 @@ fn arm64_text_fields(
             let body = decode_arm64(image, start, end.checked_sub(start)?).ok()?;
             let copies = arm64_copies(image, &body, arm64_saved(&body, 1)?, arm64_saved(&body, 0)?);
             let payload = |offset| copied_offset(&copies, offset + 4)?.checked_sub(4);
-            Some((
-                Some(payload(layout.text_color)?),
-                Some(payload(layout.font_size)?),
-                Some(payload(layout.font_weight)?),
-            ))
+            Some(TextComputedFields {
+                foreground: Some(payload(layout.text_color)?),
+                font_size: Some(payload(layout.font_size)?),
+                font_weight: Some(payload(layout.font_weight)?),
+                font_style: layout.font_style.and_then(|offset| copied_offset(&copies, offset)),
+                line_height: copied_offset(&copies, layout.line_height).or_else(|| payload(layout.line_height)),
+                letter_spacing: layout.letter_spacing.and_then(payload),
+            })
         })
         .collect();
     matches.pop_first().filter(|_| matches.is_empty())
@@ -967,7 +986,7 @@ fn text_fields(
     input: iced_x86::Register,
     output: iced_x86::Register,
     layout: &Layout,
-) -> Option<(Option<usize>, Option<usize>, Option<usize>)> {
+) -> Option<TextComputedFields> {
     let colour = layout.text_color;
     let [out_arg, in_arg, ..] = abi(image).0;
     let mut fields = BTreeSet::new();
@@ -1015,18 +1034,20 @@ fn text_fields(
                     .iter()
                     .all(|i| i.memory_index() == Register::None)
             {
+                let src_reg = src.op0_register();
+                let dst_reg = dst.op0_register();
                 let scalar = |offset, is_size| {
                     body.windows(4).find_map(|ops| {
                         let [skip, load, tag, store] = ops else { return None };
                         if skip.mnemonic() != if is_size { Mnemonic::Je } else { Mnemonic::Jne }
                             || skip.near_branch_target() != store.next_ip()
                             || load.mnemonic() != Mnemonic::Movss
-                            || load.memory_base() != src.op0_register()
+                            || load.memory_base() != src_reg
                             || load.memory_displacement64() as usize != offset + 4
                             || tag.mnemonic() != Mnemonic::Mov
-                            || tag.memory_base() != dst.op0_register()
+                            || tag.memory_base() != dst_reg
                             || store.mnemonic() != Mnemonic::Movss
-                            || store.memory_base() != dst.op0_register()
+                            || store.memory_base() != dst_reg
                             || store.op1_register() != load.op0_register()
                             || store.memory_displacement64() != tag.memory_displacement64() + 4
                             || [load, tag, store].iter().any(|i| i.memory_index() != Register::None)
@@ -1042,13 +1063,13 @@ fn text_fields(
                             let discr = body.get(check.checked_sub(1)?)?;
                             comparison.immediate8to32() == 2
                                 && discr.mnemonic() == Mnemonic::Mov
-                                && discr.memory_base() == src.op0_register()
+                                && discr.memory_base() == src_reg
                                 && discr.memory_displacement64() as usize == offset
                                 && discr.op0_register() == comparison.op0_register()
                                 && tag.op1_register() == comparison.op0_register()
                         } else {
                             comparison.immediate8to32() == 1
-                                && comparison.memory_base() == src.op0_register()
+                                && comparison.memory_base() == src_reg
                                 && comparison.memory_displacement64() as usize == offset
                                 && tag.op1_kind() == OpKind::Immediate32
                                 && tag.immediate32() == 1
@@ -1056,11 +1077,76 @@ fn text_fields(
                         valid.then_some(tag.memory_displacement64() as usize)
                     })
                 };
-                fields.insert((
-                    Some(tag.memory_displacement64() as usize),
-                    scalar(layout.font_size, true),
-                    scalar(layout.font_weight, false),
-                ));
+                let definite_length = |offset: usize| {
+                    body.windows(4).find_map(|ops| {
+                        let [cmp, skip, load, store] = ops else { return None };
+                        if cmp.mnemonic() == Mnemonic::Cmp
+                            && cmp.op0_kind() == OpKind::Memory
+                            && cmp.memory_base() == src_reg
+                            && cmp.memory_index() == Register::None
+                            && cmp.memory_displacement64() as usize == offset
+                            && cmp.op1_kind() == OpKind::Immediate8to32
+                            && cmp.immediate8to32() == -1
+                            && skip.mnemonic() == Mnemonic::Je
+                            && skip.near_branch_target() == store.next_ip()
+                            && load.mnemonic() == Mnemonic::Mov
+                            && load.op0_kind() == OpKind::Register
+                            && load.op1_kind() == OpKind::Memory
+                            && load.memory_base() == src_reg
+                            && load.memory_index() == Register::None
+                            && load.memory_displacement64() as usize == offset
+                            && load.memory_size().size() == 8
+                            && store.mnemonic() == Mnemonic::Mov
+                            && store.op0_kind() == OpKind::Memory
+                            && store.memory_base() == dst_reg
+                            && store.memory_index() == Register::None
+                            && store.op1_register() == load.op0_register()
+                            && store.memory_size().size() == 8
+                        {
+                            Some(store.memory_displacement64() as usize)
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let enum_byte = |offset: usize| {
+                    body.windows(4).find_map(|ops| {
+                        let [load, cmp, skip, store] = ops else { return None };
+                        if load.mnemonic() == Mnemonic::Movzx
+                            && load.op0_register() == Register::EAX
+                            && load.op1_kind() == OpKind::Memory
+                            && load.memory_size().size() == 1
+                            && load.memory_base() == src_reg
+                            && load.memory_index() == Register::None
+                            && load.memory_displacement64() as usize == offset
+                            && cmp.mnemonic() == Mnemonic::Cmp
+                            && cmp.op0_register() == Register::AL
+                            && cmp.op1_kind() == OpKind::Immediate8
+                            && cmp.immediate8() == u8::MAX
+                            && skip.mnemonic() == Mnemonic::Je
+                            && skip.near_branch_target() == store.next_ip()
+                            && store.mnemonic() == Mnemonic::Mov
+                            && store.op0_kind() == OpKind::Memory
+                            && store.memory_base() == dst_reg
+                            && store.memory_index() == Register::None
+                            && store.op1_register() == Register::AL
+                        {
+                            Some(store.memory_displacement64() as usize)
+                        } else {
+                            None
+                        }
+                    })
+                };
+                fields.insert(TextComputedFields {
+                    foreground: Some(tag.memory_displacement64() as usize),
+                    font_size: scalar(layout.font_size, true),
+                    font_weight: scalar(layout.font_weight, false),
+                    font_style: layout.font_style.and_then(enum_byte),
+                    line_height: definite_length(layout.line_height).or_else(|| scalar(layout.line_height, true)),
+                    letter_spacing: layout
+                        .letter_spacing
+                        .and_then(|offset| scalar(offset, true).or_else(|| definite_length(offset))),
+                });
             }
         }
     }
@@ -1079,10 +1165,37 @@ fn diagnose_computed_font_family() {
     let layout = Layout::resolve(&image).expect("layout");
     let fields = ComputedFields::locate(&image, resolver.refine, &layout).expect("computed fields");
     println!(
-        "refinement font_family {:?} computed {:?}",
-        layout.font_family, fields.font_family
+        "refinement font_family {:?} computed {:?}, font_style {:?} -> {:?}, line_height {} -> {:?}, letter_spacing {:?} -> {:?}",
+        layout.font_family,
+        fields.font_family,
+        layout.font_style,
+        fields.font_style,
+        layout.line_height,
+        fields.line_height,
+        layout.letter_spacing,
+        fields.letter_spacing
     );
     assert!(fields.font_family.is_some(), "computed font family was not copied");
+}
+
+#[test]
+fn locates_computed_text_fields() {
+    for variable in ["EQUICORD_TEST_PE", "EQUICORD_TEST_ELF", "EQUICORD_TEST_MACHO"] {
+        let Some((_memory, image)) = crate::utils::image::testing::load(variable) else {
+            continue;
+        };
+        let basics = super::locate::basics(&image).unwrap_or_else(|error| panic!("{variable}: {error}"));
+        let resolver =
+            super::surface_resolver::locate(&image, &basics).unwrap_or_else(|error| panic!("{variable}: {error}"));
+        let layout = Layout::resolve(&image).unwrap_or_else(|error| panic!("{variable}: {error}"));
+        let fields = ComputedFields::locate(&image, resolver.refine, &layout)
+            .unwrap_or_else(|| panic!("{variable}: computed fields unavailable"));
+        assert!(fields.font_size.is_some(), "{variable}: font_size");
+        assert!(fields.font_weight.is_some(), "{variable}: font_weight");
+        assert!(fields.font_family.is_some(), "{variable}: font_family");
+        assert!(fields.font_style.is_some(), "{variable}: font_style");
+        assert!(fields.line_height.is_some(), "{variable}: line_height");
+    }
 }
 
 #[test]

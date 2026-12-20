@@ -2416,6 +2416,77 @@ fn keyword_notify_matches_entries_injects_mention_and_manages_ui() {
 }
 
 #[test]
+fn voice_and_typing_events_add_update_and_remove_toolbar_content() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::api::state::ingest(
+        "READY",
+        r#"{"user":{"id":"848339671629299742","username":"thororen"},"users":[{"id":"1","username":"nobody"}]}"#,
+    );
+    let entry = |owner: &str| {
+        crate::plugin_api::extensions::all_entries()
+            .into_iter()
+            .find(|e| e.slot == "header_bar" && e.owner == owner)
+            .map(|e| e.meta)
+    };
+    rig.builtin("CallTimer");
+    rig.after(
+        "VOICE_STATE_UPDATE",
+        r#"{"user_id":"848339671629299742","channel_id":"42"}"#,
+    );
+    assert_eq!(entry("CallTimer").unwrap()["label"], "00:00");
+    rig.click("header_bar", "CallTimer", "call-duration", json!({}));
+    assert_eq!(entry("CallTimer").unwrap()["popout"]["type"], "stack");
+    rig.after(
+        "VOICE_STATE_UPDATE",
+        r#"{"user_id":"848339671629299742","channel_id":null}"#,
+    );
+    assert!(entry("CallTimer").is_none());
+    rig.builtin("TypingIndicator");
+    rig.after(
+        "TYPING_START",
+        r#"{"channel_id":"42","user_id":"1","member":{"nick":"nobody"}}"#,
+    );
+    let meta = entry("TypingIndicator").unwrap();
+    assert_eq!(meta["node"]["children"][0]["userId"], "1");
+    assert!(meta.to_string().contains("nobody is typing"));
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"42","author":{"id":"1"}}"#);
+    assert!(entry("TypingIndicator").is_none());
+    crate::api::state::reset();
+}
+
+#[test]
+fn bulk_deletes_snapshot_before_dispatch_and_persist_once_even_without_an_after_event() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    rig.builtin("MessageLoggerEnhanced");
+    let ids: Vec<_> = (0..100).map(|n| n.to_string()).collect();
+    for id in &ids {
+        rig.after(
+            "MESSAGE_CREATE",
+            &json!({"id":id, "channel_id":"42","author":{"id":"1","username":"nobody"},"content":"fixture"})
+                .to_string(),
+        );
+    }
+    let payload = json!({"channel_id":"42","ids":ids}).to_string();
+    let start = Instant::now();
+    assert!(matches!(
+        rig.before("MESSAGE_DELETE_BULK", &payload),
+        Some(Verdict::Pass)
+    ));
+    println!("100 deletes before dispatch: {:?}", start.elapsed());
+    assert!(rig.storage("MessageLoggerEnhanced")["loggedMessages"].is_null());
+    rig.engine.fire_all_timers();
+    rig.after("MESSAGE_DELETE_BULK", &payload);
+    let stored = rig.storage("MessageLoggerEnhanced");
+    let logs = stored["loggedMessages"].as_array().unwrap();
+    assert_eq!(logs.len(), 100);
+    assert_eq!(logs[0]["id"], "0");
+    assert_eq!(logs[99]["id"], "99");
+    crate::api::state::reset();
+}
+
+#[test]
 fn message_logger_keeps_deletes_records_inline_edits_and_normalizes_nonces() {
     let mut rig = Rig::new();
     settings_model::set("plugins.MessageLogger.logDeletes", true);

@@ -1,5 +1,6 @@
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, Settings } from "@api/Settings";
 import { Devs } from "@utils/constants";
+import { typingIndicator } from "@utils/typingIndicator";
 import definePlugin, { OptionType } from "@utils/types";
 
 const IndicatorMode = {
@@ -47,4 +48,13 @@ definePlugin({
     isVencord: true,
     isModified: true,
     settings,
+    ...typingIndicator(() => ({
+        currentOnly: false,
+        current: settings.store.includeCurrentChannel && !Settings.plugins.TypingTweaks?.enabled,
+        muted: settings.store.includeMutedChannels,
+        ignored: settings.store.includeIgnoredUsers,
+        blocked: settings.store.includeBlockedUsers,
+        avatars: Boolean(settings.store.indicatorMode & IndicatorMode.Avatars),
+        dots: Boolean(settings.store.indicatorMode & IndicatorMode.Dots),
+    })),
 });

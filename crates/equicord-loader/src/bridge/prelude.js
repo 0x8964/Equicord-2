@@ -2513,7 +2513,7 @@
                 expressionPicker: makeSlot("expression_picker"),
                 gifPicker: makeSlot("gif_picker"),
                 chatButtons: makeSlot("chat_button"),
-                userArea: makeSlot("user_area"),
+                userArea: makeSlot(JSON.parse(host.extensionOp("userAreaFallback", "{}")) ? "header_bar" : "user_area"),
                 headerBar: (() => {
                     const slot = makeSlot("header_bar");
                     const renderButtons = () => {

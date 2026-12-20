@@ -30,6 +30,11 @@ use crate::utils::image::{Callees, Image};
 use crate::utils::ops::{self, Op, Reg};
 
 static USER_AREA_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static INSTALL_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn needs_header_fallback() -> bool {
+    INSTALL_ATTEMPTED.load(Ordering::Acquire) && INLINE.get().is_none() && USER_AREA_TRAMP.load(Ordering::Acquire) == 0
+}
 static CONTROL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static CHILD_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -1898,7 +1903,7 @@ fn inline_targets(image: &Image) -> Result<Inline, String> {
 fn install_inline(image: &Image) -> Result<Inline, String> {
     let inline = inline_targets(image)?;
     if shared_account_child(image, inline.child) {
-        return Err("account row child is shared, so plugin buttons stay on the mute control".to_owned());
+        return Err("account row child is shared, inline insertion skipped".to_owned());
     }
     let hooks = [
         (inline.control, control_detour as *const () as usize, &CONTROL_TRAMP),
@@ -2058,6 +2063,7 @@ core::arch::global_asm!(
 
 pub fn install(image: &Image) -> String {
     use crate::utils::hook::Hook;
+    INSTALL_ATTEMPTED.store(true, Ordering::Release);
     let site = match locate(image) {
         Ok(site) => site,
         Err(err) => return format!("user_area: {err}"),

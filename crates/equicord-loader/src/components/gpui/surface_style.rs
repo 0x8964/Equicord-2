@@ -39,6 +39,8 @@ pub(super) enum Value {
     Scalar(u32, f32),
     Number(f32),
     Enum(u8),
+    Inherited,
+    FontFamily(Vec<String>),
     Fixed,
     ZIndex(Option<i32>),
     Color([f32; 4]),
@@ -153,11 +155,22 @@ pub(super) fn paint_property(name: &str) -> bool {
     matches!(name, "opacity" | "color" | "background" | "border-color")
 }
 
+pub(super) fn is_inherited_property(name: &str) -> bool {
+    matches!(
+        name,
+        "color" | "font-family" | "font-size" | "font-weight" | "font-style" | "line-height" | "letter-spacing"
+    )
+}
+
 pub(super) fn field(name: &str, fields: &ComputedFields) -> Option<usize> {
     match name {
         "opacity" => return Some(fields.opacity),
+        "font-family" => return fields.font_family,
         "font-size" => return fields.font_size,
         "font-weight" => return fields.font_weight,
+        "font-style" => return fields.font_style,
+        "line-height" => return fields.line_height,
+        "letter-spacing" => return fields.letter_spacing,
         "display" => return fields.display,
         "position" => return fields.position,
         "flex-wrap" => return fields.flex_wrap,
@@ -195,6 +208,7 @@ pub(super) fn enum_values(name: &str) -> &'static [(u8, &'static str)] {
     match name {
         "display" => &[(0, "block"), (1, "flex"), (2, "grid"), (3, "none")],
         "position" => &[(0, "relative"), (1, "absolute")],
+        "font-style" => &[(0, "normal"), (1, "italic"), (2, "oblique")],
         "background-size" | "object-fit" => &[(1, "contain"), (2, "cover")],
         "flex-wrap" => &[(0, "nowrap"), (1, "wrap"), (2, "wrap-reverse")],
         "overflow-x" | "overflow-y" => &[(0, "visible"), (2, "hidden")],
@@ -237,7 +251,60 @@ pub(super) fn parse(name: &str, text: &str) -> Option<Value> {
         let value: f32 = text.parse().ok()?;
         return (0.0..=1.0).contains(&value).then_some(Value::Scalar(1, value));
     }
+    if is_inherited_property(name) && matches!(text.trim().to_ascii_lowercase().as_str(), "inherit" | "unset") {
+        return Some(Value::Inherited);
+    }
+    if name == "font-family" {
+        return match text.trim().to_ascii_lowercase().as_str() {
+            "initial" => Some(Value::FontFamily(vec!["sans-serif".to_owned()])),
+            _ => font_family(text).map(Value::FontFamily),
+        };
+    }
+    if name == "font-style" {
+        let lower = text.trim().to_ascii_lowercase();
+        return match lower.as_str() {
+            "normal" | "initial" => Some(Value::Enum(0)),
+            "italic" => Some(Value::Enum(1)),
+            "oblique" => Some(Value::Enum(2)),
+            _ => None,
+        };
+    }
+    if name == "line-height" {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("normal") || trimmed.eq_ignore_ascii_case("initial") {
+            return Some(Value::Scalar(2, 1.2));
+        }
+        if let Some(pct) = trimmed.strip_suffix('%') {
+            let value: f32 = pct.trim().parse().ok()?;
+            return (value.is_finite() && value > 0.0 && value <= 1000.0).then_some(Value::Scalar(2, value * 0.01));
+        }
+        if let Some(rem) = trimmed.strip_suffix("rem") {
+            let value: f32 = rem.trim().parse().ok()?;
+            return (value.is_finite() && value > 0.0 && value <= 64.0).then_some(Value::Scalar(1, value));
+        }
+        if let Some(px) = trimmed.strip_suffix("px") {
+            let value: f32 = px.trim().parse().ok()?;
+            return (value.is_finite() && value > 0.0 && value <= 1024.0).then_some(Value::Scalar(0, value));
+        }
+        let value: f32 = trimmed.parse().ok()?;
+        return (value.is_finite() && value > 0.0 && value <= 64.0).then_some(Value::Scalar(2, value));
+    }
+    if name == "letter-spacing" {
+        let trimmed = text.trim();
+        if trimmed.eq_ignore_ascii_case("normal") || trimmed.eq_ignore_ascii_case("initial") {
+            return Some(Value::Scalar(0, 0.0));
+        }
+        let (tag, raw) = trimmed
+            .strip_suffix("rem")
+            .map_or((0, trimmed.trim_end_matches("px")), |v| (1, v));
+        let value: f32 = raw.trim().parse().ok()?;
+        let max = if tag == 0 { 256.0 } else { 16.0 };
+        return (value.is_finite() && (-max..=max).contains(&value)).then_some(Value::Scalar(tag, value));
+    }
     if name == "font-size" {
+        if text.trim().eq_ignore_ascii_case("initial") {
+            return Some(Value::Scalar(0, 16.0));
+        }
         let (tag, value) = text
             .strip_suffix("rem")
             .map_or((0, text.trim_end_matches("px")), |text| (1, text));
@@ -246,6 +313,12 @@ pub(super) fn parse(name: &str, text: &str) -> Option<Value> {
         return (value > 0.0 && value <= max).then_some(Value::Scalar(tag, value));
     }
     if name == "font-weight" {
+        if text.trim().eq_ignore_ascii_case("initial") || text.trim().eq_ignore_ascii_case("normal") {
+            return Some(Value::Scalar(1, 400.0));
+        }
+        if text.trim().eq_ignore_ascii_case("bold") {
+            return Some(Value::Scalar(1, 700.0));
+        }
         let value: f32 = text.parse().ok()?;
         return (1.0..=1000.0).contains(&value).then_some(Value::Scalar(1, value));
     }
@@ -293,6 +366,32 @@ pub(super) fn parse(name: &str, text: &str) -> Option<Value> {
     };
     let value: f32 = text.trim().parse().ok()?;
     (value.is_finite() && (value >= 0.0 || INSET.contains(&name))).then_some(Value::Scalar(tag, value * scale))
+}
+
+fn font_family(text: &str) -> Option<Vec<String>> {
+    let mut input = ParserInput::new(text);
+    let mut parser = Parser::new(&mut input);
+    let families: Result<Vec<_>, ParseError<()>> = parser.parse_comma_separated(|family| {
+        let mut name = match family.next()?.clone() {
+            Token::Ident(name) | Token::QuotedString(name) => name.to_string(),
+            _ => return Err(family.new_custom_error(())),
+        };
+        while !family.is_exhausted() {
+            let Token::Ident(part) = family.next()?.clone() else {
+                return Err(family.new_custom_error(()));
+            };
+            name.push(' ');
+            name.push_str(&part);
+        }
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err(family.new_custom_error(()));
+        }
+        Ok(trimmed.to_owned())
+    });
+    let families = families.ok()?;
+    parser.expect_exhausted().ok()?;
+    (!families.is_empty()).then_some(families)
 }
 
 fn picture(text: &str) -> Option<Option<std::sync::Arc<Picture>>> {
@@ -472,6 +571,8 @@ pub(super) unsafe fn apply(out: *mut u8, fields: &ComputedFields, name: &str, va
                 slot.cast::<u32>().write_unaligned(tag);
                 slot.add(4).cast::<f32>().write_unaligned(value);
             }
+            Value::Inherited => {}
+            Value::FontFamily(stack) => crate::patches::font_loader::apply_css_family(slot, &stack),
             Value::Number(value) => slot.cast::<f32>().write_unaligned(value),
             Value::Enum(value) => slot.write(value),
             Value::Color(color) if name == "background" => {
@@ -598,7 +699,55 @@ fn surface_style_serializes_supported_native_inputs() {
     assert_eq!(parse("font-size", "18px"), Some(Value::Scalar(0, 18.0)));
     assert_eq!(parse("font-size", "1.5rem"), Some(Value::Scalar(1, 1.5)));
     assert_eq!(parse("font-size", "150%"), None);
+    assert_eq!(parse("font-size", "initial"), Some(Value::Scalar(0, 16.0)));
     assert_eq!(parse("font-weight", "700"), Some(Value::Scalar(1, 700.0)));
+    assert_eq!(parse("font-weight", "normal"), Some(Value::Scalar(1, 400.0)));
+    assert_eq!(parse("font-weight", "bold"), Some(Value::Scalar(1, 700.0)));
+    assert_eq!(parse("font-family", "inherit"), Some(Value::Inherited));
+    assert_eq!(parse("font-family", "unset"), Some(Value::Inherited));
+    assert_eq!(parse("font-size", "inherit"), Some(Value::Inherited));
+    assert_eq!(parse("font-size", "unset"), Some(Value::Inherited));
+    assert_eq!(parse("font-weight", "initial"), Some(Value::Scalar(1, 400.0)));
+    assert_eq!(
+        parse("font-family", "'Tilt Neon', system-ui, sans-serif"),
+        Some(Value::FontFamily(vec![
+            "Tilt Neon".to_owned(),
+            "system-ui".to_owned(),
+            "sans-serif".to_owned()
+        ]))
+    );
+    assert_eq!(
+        parse("font-family", "initial"),
+        Some(Value::FontFamily(vec!["sans-serif".to_owned()]))
+    );
+    assert_eq!(
+        parse("font-family", "\"name with spaces\""),
+        Some(Value::FontFamily(vec!["name with spaces".to_owned()]))
+    );
+    assert_eq!(
+        parse("font-family", "Tilt Neon, system-ui"),
+        Some(Value::FontFamily(vec!["Tilt Neon".to_owned(), "system-ui".to_owned()]))
+    );
+    assert_eq!(
+        parse("font-family", &"x".repeat(24)),
+        Some(Value::FontFamily(vec!["x".repeat(24)]))
+    );
+    assert_eq!(parse("font-family", &"x".repeat(129)), None);
+    assert_eq!(parse("font-family", "var(--font-family)"), None);
+    assert_eq!(parse("font-style", "italic"), Some(Value::Enum(1)));
+    assert_eq!(parse("font-style", "oblique"), Some(Value::Enum(2)));
+    assert_eq!(parse("font-style", "initial"), Some(Value::Enum(0)));
+    assert_eq!(parse("font-style", "inherit"), Some(Value::Inherited));
+    assert_eq!(parse("line-height", "1.5"), Some(Value::Scalar(2, 1.5)));
+    assert_eq!(parse("line-height", "24px"), Some(Value::Scalar(0, 24.0)));
+    assert_eq!(parse("line-height", "1.5rem"), Some(Value::Scalar(1, 1.5)));
+    assert_eq!(parse("line-height", "150%"), Some(Value::Scalar(2, 1.5)));
+    assert_eq!(parse("line-height", "normal"), Some(Value::Scalar(2, 1.2)));
+    assert_eq!(parse("line-height", "unset"), Some(Value::Inherited));
+    assert_eq!(parse("letter-spacing", "0.5px"), Some(Value::Scalar(0, 0.5)));
+    assert_eq!(parse("letter-spacing", "-0.02rem"), Some(Value::Scalar(1, -0.02)));
+    assert_eq!(parse("letter-spacing", "normal"), Some(Value::Scalar(0, 0.0)));
+    assert_eq!(parse("letter-spacing", "inherit"), Some(Value::Inherited));
     assert_eq!(parse("border-top-width", "2px"), Some(Value::Scalar(0, 2.0)));
     assert_eq!(parse("border-top-left-radius", "25%"), None);
     assert_eq!(parse("flex-grow", "2"), Some(Value::Number(2.0)));
@@ -618,6 +767,59 @@ fn surface_style_serializes_supported_native_inputs() {
     assert_eq!(translation("translate3d(12px, 0, 1px)"), None);
     assert_eq!(translation("translate3d(12px, 0, 0%)"), None);
     assert_eq!(translation("translate(2px) scale(2)"), None);
+}
+
+#[test]
+fn surface_style_writes_the_located_inline_font_family() {
+    let fields = super::surface_style_layout::ComputedFields {
+        foreground: None,
+        background: 0,
+        border_color: 0,
+        opacity: 0,
+        font_size: None,
+        font_weight: None,
+        font_family: Some(0),
+        font_style: None,
+        line_height: None,
+        letter_spacing: None,
+        display: None,
+        position: None,
+        sizes: [None; 7],
+        inset: [None; 4],
+        padding: [None; 4],
+        gap: [None; 2],
+        borders: [None; 4],
+        radii: [None; 4],
+        flex_factors: [None; 2],
+        flex_wrap: None,
+        overflow: [None; 2],
+        alignment: [None; 2],
+        box_shadow: None,
+    };
+    let mut style = [0; 24];
+    let Value::FontFamily(family) = parse("font-family", "system-ui, sans-serif").unwrap() else {
+        panic!("font-family value");
+    };
+    // SAFETY: this test Style reserves a 24-byte inline SharedString at the located field.
+    unsafe { apply(style.as_mut_ptr(), &fields, "font-family", Value::FontFamily(family)) };
+    assert_eq!(usize::from(style[0]), "system-ui".len());
+    assert_eq!(&style[1..10], b"system-ui");
+
+    let mut static_style = [0; 24];
+    let long_name = "Fira Sans Extra Condensed";
+    let Value::FontFamily(long_family) = parse("font-family", long_name).unwrap() else {
+        panic!("long font-family value");
+    };
+    // SAFETY: this test Style reserves a 24-byte SharedString at the located field.
+    unsafe {
+        apply(
+            static_style.as_mut_ptr(),
+            &fields,
+            "font-family",
+            Value::FontFamily(long_family),
+        )
+    };
+    assert_eq!(static_style[0], 0x18);
 }
 
 #[test]
@@ -723,6 +925,9 @@ fn surface_style_replaces_the_native_box_shadow_vector() {
         font_size: None,
         font_weight: None,
         font_family: None,
+        font_style: None,
+        line_height: None,
+        letter_spacing: None,
         display: None,
         position: None,
         sizes: [None; 7],

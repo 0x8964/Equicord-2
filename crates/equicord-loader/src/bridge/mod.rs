@@ -349,11 +349,15 @@ static DROPS_REPORTED: Mutex<Option<Instant>> = Mutex::new(None);
 const DROPS_REPORTED_EVERY: Duration = Duration::from_secs(10);
 
 fn send_after(event: &str, data: &str) -> bool {
-    if AFTER_QUEUED.load(Ordering::Relaxed) >= AFTER_QUEUE {
+    if AFTER_QUEUED
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |waiting| {
+            (waiting < AFTER_QUEUE).then_some(waiting + 1)
+        })
+        .is_err()
+    {
         AFTER_DROPPED.fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    AFTER_QUEUED.fetch_add(1, Ordering::Relaxed);
     if send(Task::After {
         event: event.to_owned(),
         data: data.to_owned(),
@@ -434,7 +438,7 @@ fn ask(event: &str, data: &str) -> Verdict {
     }) {
         return Verdict::Pass;
     }
-    answer.recv_timeout(limit).unwrap_or_else(|_| {
+    answer.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_else(|_| {
         if !STALLED.swap(true, Ordering::Relaxed) {
             log(&format!(
                 "gateway: plugins took too long on {event}, gateway data goes through unchanged until the JS thread answers"
@@ -821,10 +825,13 @@ pub fn start() {
                 save_meta_cache(&cache_path, &meta_cache);
             }
             engine.trim_memory();
+            let registered = plugins::all();
             log(&format!(
-                "plugins: {} loaded ({} active)",
-                plugins::all().len(),
-                engine.active_count()
+                "plugins: {} registered, {} enabled, {} scripts started, {} failed actions",
+                registered.len(),
+                registered.iter().filter(|plugin| plugin.enabled()).count(),
+                engine.active_count(),
+                failed_plugin_action_count()
             ));
             if cfg!(feature = "dev") {
                 watch();
