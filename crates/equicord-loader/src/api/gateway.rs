@@ -122,6 +122,15 @@ pub fn has_before(event: &str) -> bool {
     })
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn has_local_listener(event: &str) -> bool {
+    debug_assert!(event.starts_with("equicord:"));
+    ENTRIES_COUNT.load(Ordering::Acquire) != 0
+        && ENTRIES
+            .read()
+            .is_ok_and(|entries| entries.iter().any(|entry| entry.event == event))
+}
+
 #[cfg(test)]
 pub fn registered(event: &str) -> usize {
     ENTRIES

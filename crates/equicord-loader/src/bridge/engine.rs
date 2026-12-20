@@ -1909,6 +1909,10 @@ impl Engine {
     }
 
     pub fn handle(&mut self, task: Task) {
+        self.handle_with_priority(task, None);
+    }
+
+    pub(super) fn handle_with_priority(&mut self, task: Task, high: Option<&Receiver<Task>>) {
         match task {
             #[cfg(windows)]
             Task::ToolboxClick { owner, label } => {
@@ -1937,13 +1941,39 @@ impl Engine {
                 self.report_latency(&event, "queue", queued);
             }
             Task::After { event, data } => {
-                for index in self.listeners("after", &event) {
+                let listeners = self.listeners("after", &event);
+                // READY can take most of the input deadline per plugin. A queued reload may
+                // remove or reorder listeners, so keep the original owners across yields.
+                let owners = (high.is_some() && matches!(event.as_str(), "READY" | "READY_SUPPLEMENTAL"))
+                    .then(|| listeners.iter().map(|&i| self.loaded[i].plugin).collect::<Vec<_>>());
+                for (position, mut index) in listeners.into_iter().enumerate() {
+                    if let Some(owners) = &owners
+                        && position > 0
+                    {
+                        self.drain_high(high);
+                        let same = |loaded: &Loaded| std::ptr::eq(loaded.plugin, owners[position]);
+                        if !self.loaded.get(index).is_some_and(same) {
+                            let Some(current) = self.loaded.iter().position(same) else {
+                                continue;
+                            };
+                            index = current;
+                        }
+                        if !self.loaded[index].running {
+                            continue;
+                        }
+                    }
                     let started = Instant::now();
                     let name = self.loaded[index].plugin.name;
                     self.call(index, TASK_LIMIT, |_, bridge| {
+                        // Avoid copying the session into QuickJS for plugins that only need the signal.
+                        let payload = if event == "READY" && !bridge.get::<_, bool>("needsReadyData")? {
+                            ""
+                        } else {
+                            data.as_str()
+                        };
                         bridge
                             .get::<_, Function>("after")?
-                            .call::<_, ()>((event.as_str(), data.as_str()))
+                            .call::<_, ()>((event.as_str(), payload))
                     });
                     self.report_latency(&event, name, started.elapsed());
                 }
@@ -2330,7 +2360,7 @@ impl Engine {
                     if matches!(task, Task::After { .. }) {
                         super::after_taken();
                     }
-                    self.handle(task);
+                    self.handle_with_priority(task, high);
                     super::task_done();
                     continue;
                 }
@@ -2358,7 +2388,7 @@ impl Engine {
                     if matches!(task, Task::After { .. }) {
                         super::after_taken();
                     }
-                    self.handle(task);
+                    self.handle_with_priority(task, high);
                     super::task_done();
                 }
                 Err(RecvTimeoutError::Timeout) => {}

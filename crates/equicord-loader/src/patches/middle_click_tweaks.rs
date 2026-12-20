@@ -360,19 +360,18 @@ extern "Rust" fn dispatch_event_detour(window: *mut c_void, event: *const u8, cx
             if surface_focus && matches!(key, "tab" | "left" | "right" | "up" | "down" | "enter" | "space") {
                 crate::components::gpui::note_surface_focus_input(window, true);
             }
-            if surface_focus && matches!(key, "enter" | "space") {
-                crate::components::gpui::request_surface_popup(window, true);
-            }
             if event.add(0x38).cast::<u32>().read_unaligned() != 0 {
                 return false;
             }
+            if surface_focus && matches!(key, "enter" | "space") {
+                crate::components::gpui::request_surface_popup(window, true);
+            }
             if key == "escape" {
-                return crate::components::gpui::with_input_app(cx, || {
-                    if toolbox {
-                        crate::plugins::equicord_toolbox::dismiss_on_escape();
-                    }
-                    false
-                });
+                return toolbox
+                    && crate::components::gpui::with_input_app(
+                        cx,
+                        crate::plugins::equicord_toolbox::dismiss_on_escape,
+                    );
             }
             toolbox
                 && matches!(key, "left" | "right" | "up" | "down" | "enter")
@@ -392,12 +391,20 @@ extern "Rust" fn dispatch_event_detour(window: *mut c_void, event: *const u8, cx
         // SAFETY: the validated dispatch entry receives a PlatformInput. Key events keep the key String at 0x08,
         // key_char Option<String> at 0x20, modifiers at 0x38 and is_held at 0x40, modifiers_changed its modifiers at 0x04.
         let prevented = std::panic::catch_unwind(|| unsafe {
+            let name = match kind {
+                KEY_DOWN => "equicord:keydown",
+                KEY_UP => "equicord:keyup",
+                _ => "equicord:modifiers",
+            };
+            if !gateway::has_local_listener(name) {
+                return false;
+            }
             let held = |at: usize| {
                 let flags = event.add(at).cast::<[u8; 4]>().read_unaligned();
                 serde_json::json!({ "ctrl": flags[0] != 0, "alt": flags[1] != 0, "shift": flags[2] != 0, "meta": flags[3] != 0 })
             };
             if kind == MODIFIERS_CHANGED {
-                gateway::emit("equicord:modifiers", &held(0x04).to_string());
+                gateway::emit(name, &held(0x04).to_string());
                 return false;
             }
             let text = |at: usize| {
@@ -414,16 +421,17 @@ extern "Rust" fn dispatch_event_detour(window: *mut c_void, event: *const u8, cx
             let Some(key) = text(0x08) else { return false };
             let mut data = held(0x38);
             data["key"] = key.into();
-            data["keyChar"] = text(0x20).into();
             if kind == KEY_UP {
-                gateway::emit("equicord:keyup", &data.to_string());
+                data["keyChar"] = serde_json::Value::Null;
+                gateway::emit(name, &data.to_string());
                 return false;
             }
+            data["keyChar"] = text(0x20).into();
             data["repeat"] = (event.add(0x40).read() != 0).into();
             let data = data.to_string();
-            let verdict = gateway::local("equicord:keydown", data.clone());
-            gateway::emit("equicord:keydown", &data);
-            matches!(verdict, Some(Verdict::Drop))
+            let prevented = gateway::has_before(name) && matches!(gateway::local(name, data.clone()), Some(Verdict::Drop));
+            gateway::emit(name, &data);
+            prevented
         })
         .unwrap_or(false);
         // The key strings of a prevented event are never freed, a few bytes per press.

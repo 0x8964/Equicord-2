@@ -111,10 +111,8 @@ fn dismiss() {
 }
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn dismiss_on_escape() {
-    if dismiss_for_modal() {
-        crate::components::gpui::redraw_workspace();
-    }
+pub(crate) fn dismiss_on_escape() -> bool {
+    dismiss_for_modal()
 }
 
 #[cfg(target_arch = "x86_64")]

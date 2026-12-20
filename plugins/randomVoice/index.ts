@@ -16,7 +16,12 @@ let isRecordingKeybind = false;
 
 function recordKeybind(event: KeyboardEvent) {
     event.preventDefault();
-    if (isModifierKey(event.key)) return;
+    if (event.repeat || isModifierKey(event.key)) return;
+    if (event.key === "Escape") return stopRecording();
+    if (!canBind(event)) {
+        showToast?.("Add Ctrl, Alt or Meta, or use Shift with a non-text key. Escape cancels recording.", "warning");
+        return;
+    }
     Storage.set("keybind", eventToKeybind(event));
     stopRecording();
 }
@@ -39,7 +44,7 @@ function eventToKeybind(event: KeyboardEvent) {
 
 function getConfiguredKeybind() {
     const raw = Storage.get<string[]>("keybind", DEFAULT_KEYBIND);
-    if (Array.isArray(raw) && raw.some(key => !isModifierKey(key))) return raw;
+    if (Array.isArray(raw) && raw.every(key => typeof key === "string") && raw.some(key => !isModifierKey(key))) return raw;
     return DEFAULT_KEYBIND;
 }
 
@@ -104,8 +109,9 @@ function addPressedModifiers(event: KeyboardEvent, keys: string[]) {
     if (event.altKey) keys.push("Alt");
 }
 
-function keybindUsesModifier() {
-    return getConfiguredKeybind().some(isModifierKey);
+function canBind(event: KeyboardEvent) {
+    // Phoenix does not report text focus. Shift alone must still allow typing capital letters.
+    return event.ctrlKey || event.altKey || event.metaKey || (event.shiftKey && event.key.length > 1);
 }
 
 function normalizeKey(key: string) {
@@ -125,12 +131,11 @@ function normalizeCode(code: string) {
 function onKeyDown(event: KeyboardEvent) {
     if (isRecordingKeybind) return;
     if (!settings.store.keybindEnabled) return;
-    // Phoenix does not say whether a text input has focus, so a bind without a modifier would eat typed keys.
-    if (!keybindUsesModifier()) return;
+    if (!canBind(event)) return;
     if (!matchesKeybind(event)) return;
 
     event.preventDefault();
-    joinRandomVoice();
+    if (!event.repeat) joinRandomVoice();
 }
 
 const settings = definePluginSettings({
@@ -175,6 +180,7 @@ const settings = definePluginSettings({
         onAction(action: string) {
             if (action === "toggle-keybind") {
                 settings.store.keybindEnabled = !settings.store.keybindEnabled;
+                if (!settings.store.keybindEnabled) stopRecording();
             } else if (action === "record-keybind") {
                 isRecordingKeybind = true;
                 addKeyListener("keydown", recordKeybind);

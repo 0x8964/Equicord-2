@@ -72,8 +72,8 @@ export function typingIndicator(options: () => Options) {
 
     return {
         stop,
+        onReady: stop,
         gateway: {
-            READY: stop,
             TYPING_START(data: Record<string, any>) {
                 const { user_id: id, channel_id: channel } = data;
                 if (typeof id !== "string" || typeof channel !== "string") return;

@@ -915,6 +915,77 @@ fn natives_return_values_and_throw_errors() {
 }
 
 #[test]
+fn ready_signals_skip_payload_decoding_and_yield_to_input_between_plugins() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestSignal",
+        r#"
+        let ready = false;
+        equicord.definePlugin({
+            onReady() { ready = arguments.length === 0 },
+            gatewayBefore: { "equicord:keydown"() { if (ready) return { ready } } }
+        })"#,
+    );
+    rig.after("READY", "invalid");
+    assert!(matches!(
+        rig.before("equicord:keydown", "{}"),
+        Some(Verdict::Replace(_))
+    ));
+    let payload = json!({"user": {"id": "101"}, "padding": "x".repeat(1 << 20)}).to_string();
+    let started = Instant::now();
+    rig.after("READY", &payload);
+    eprintln!("1 MiB READY signal: {:?}", started.elapsed());
+    rig.load(
+        "TestReadyBody",
+        r#"
+        let pressed = false;
+        equicord.definePlugin({
+            gatewayBefore: { "equicord:keydown"(data) { pressed = data.ready } },
+            gateway: { READY(data) { equicord.storage.set("result", [data.user.id, pressed]) } }
+        })"#,
+    );
+    let (sender, high) = channel();
+    let (reply, answer) = sync_channel(1);
+    sender
+        .send(Task::Before {
+            event: "equicord:keydown".into(),
+            data: "{}".into(),
+            deadline: Instant::now() + Duration::from_secs(1),
+            reply,
+        })
+        .unwrap();
+    rig.engine.handle_with_priority(
+        Task::After {
+            event: "READY".into(),
+            data: r#"{"user":{"id":"101"}}"#.into(),
+        },
+        Some(&high),
+    );
+    assert!(matches!(answer.try_recv(), Ok(Verdict::Replace(_))));
+    assert_eq!(rig.storage("TestReadyBody")["result"], json!(["101", true]));
+}
+
+#[test]
+fn ready_signal_and_wildcard_listeners_share_a_plugin_without_losing_data() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestSignalBody",
+        r#"
+        let count = 0;
+        equicord.definePlugin({
+            onReady() { count++ },
+            gateway: { "*"(data, event) {
+                if (event === "READY") equicord.storage.set("result", [count, data.user.id])
+            } }
+        })"#,
+    );
+    for (count, id) in [(1, "101"), (2, "102")] {
+        rig.after("READY", &json!({"user": {"id": id}}).to_string());
+        assert_eq!(rig.storage("TestSignalBody")["result"], json!([count, id]));
+    }
+}
+
+#[test]
 fn after_handlers_see_every_event_they_asked_for() {
     let mut rig = Rig::new();
     rig.load(
@@ -4208,7 +4279,13 @@ fn rest_and_command_batch3_stop_auto_unread_status_presets_read_all_unsuppress_p
     // UnsuppressEmbeds: the menu item clears SUPPRESS_EMBEDS (4)
     rest.lock().unwrap().clear();
     rig.builtin("UnsuppressEmbeds");
-    crate::api::state::ingest("MESSAGE_CREATE", r#"{"channel_id":"1","id":"999","flags":4}"#);
+    // Supply the sender and channel here so the permission check is independent of preceding tests.
+    crate::api::state::ingest("USER_UPDATE", r#"{"id":"100"}"#);
+    crate::api::state::ingest("CHANNEL_CREATE", r#"{"id":"1","type":1}"#);
+    crate::api::state::ingest(
+        "MESSAGE_CREATE",
+        r#"{"channel_id":"1","id":"999","author":{"id":"100"},"flags":4}"#,
+    );
     rig.click(
         "context_menu",
         "UnsuppressEmbeds",
@@ -7390,7 +7467,9 @@ fn batch8_tools_palette_themes_search_and_media_plugins() {
     }
     rig.pump();
 
+    rig.after("STREAM_CREATE", r#"{"stream_key":"guild:g1:old:200"}"#);
     rig.after("STREAM_CREATE", r#"{"stream_key":"guild:g1:vc1:200"}"#);
+    rig.after("STREAM_DELETE", r#"{"stream_key":"guild:g1:old:200"}"#);
     rig.pump();
     let stream_menu = rig.open_menu(
         "user-context",
@@ -7415,9 +7494,9 @@ fn batch8_tools_palette_themes_search_and_media_plugins() {
     assert!(
         requests.iter().any(|request| {
             request["method"] == "GET"
-                && request["path"]
-                    .as_str()
-                    .is_some_and(|path| path.starts_with("/streams/") && path.contains("/preview?"))
+                && request["path"].as_str().is_some_and(|path| {
+                    path.starts_with("/streams/") && path.contains("vc1") && path.contains("/preview?")
+                })
         }),
         "the stream preview action should request the active stream preview: {requests:?}"
     );
@@ -10200,6 +10279,122 @@ fn profile_sections_render_per_user_and_side_in_priority_order() {
 }
 
 #[test]
+fn channel_tab_keybinds_normalize_modifiers_and_close_once_per_press() {
+    use crate::plugin_api::extensions::{clear_active_channel, record_active_channel};
+    static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut rig = Rig::new();
+    plugins::natives::register("openExternal", |args| {
+        OPENED.lock().unwrap().push(args[0].as_str().unwrap().to_owned());
+        Ok(Value::Null)
+    });
+    settings_model::put("plugins.ChannelTabs.closeTabKeybind", json!(" shift + Control + w "));
+    rig.builtin("ChannelTabs");
+    rig.pump();
+    let key = |name: &str, shift: bool, repeat: bool| {
+        json!({
+            "key": name, "keyChar": null, "ctrl": true, "alt": false, "shift": shift, "meta": false, "repeat": repeat
+        })
+        .to_string()
+    };
+    assert!(matches!(
+        rig.before("equicord:keydown", &key("tab", false, false)),
+        Some(Verdict::Pass)
+    ));
+    for channel in 300000000000000001..=300000000000000003 {
+        record_active_channel(channel);
+        assert!(matches!(
+            rig.before("equicord:keydown", &key("t", false, false)),
+            Some(Verdict::Drop)
+        ));
+    }
+    clear_active_channel();
+    assert!(matches!(
+        rig.before("equicord:keydown", &key("w", false, false)),
+        Some(Verdict::Pass)
+    ));
+    for repeat in [false, true, true] {
+        assert!(matches!(
+            rig.before("equicord:keydown", &key("w", true, repeat)),
+            Some(Verdict::Drop)
+        ));
+    }
+    let visits = OPENED.lock().unwrap().clone();
+    assert_eq!(visits, ["discord://-/channels/@me/300000000000000002"]);
+    assert_eq!(
+        rig.render_ui("ChannelTabs", "tabSet")
+            .unwrap()
+            .to_string()
+            .matches("visit:")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn recent_dm_keybind_ignores_extra_modifiers_and_opens_once_on_control_release() {
+    static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::plugin_api::extensions::clear_active_channel();
+    plugins::natives::register("openChannel", |args| {
+        if args[0] == "300000000000000003" {
+            return Ok(json!(false));
+        }
+        OPENED.lock().unwrap().push(args.to_string());
+        Ok(json!(true))
+    });
+    plugins::natives::register("openExternal", |args| {
+        OPENED.lock().unwrap().push(args[0].as_str().unwrap().to_owned());
+        Ok(Value::Null)
+    });
+    rig.builtin("RecentDMSwitcher");
+    let tab = |alt: bool, meta: bool| {
+        json!({
+            "key": "tab", "keyChar": null, "ctrl": true, "alt": alt, "shift": false, "meta": meta, "repeat": false
+        })
+        .to_string()
+    };
+    let plain = tab(false, false);
+    assert!(matches!(rig.before("equicord:keydown", &plain), Some(Verdict::Pass)));
+    for id in ["dm1", "dm2"] {
+        crate::api::state::ingest("CHANNEL_CREATE", &json!({"id": id, "type": 1}).to_string());
+        rig.after("MESSAGE_CREATE", &json!({"channel_id": id}).to_string());
+    }
+    for other in [tab(true, false), tab(false, true)] {
+        assert!(matches!(rig.before("equicord:keydown", &other), Some(Verdict::Pass)));
+    }
+    assert!(matches!(rig.before("equicord:keydown", &plain), Some(Verdict::Drop)));
+    rig.after(
+        "equicord:modifiers",
+        r#"{"ctrl":true,"alt":false,"shift":false,"meta":false}"#,
+    );
+    rig.after("equicord:keydown", &plain);
+    assert!(OPENED.lock().unwrap().is_empty());
+    for _ in 0..2 {
+        rig.after(
+            "equicord:modifiers",
+            r#"{"ctrl":false,"alt":false,"shift":false,"meta":false}"#,
+        );
+    }
+    let opened = OPENED.lock().unwrap().clone();
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0].contains("dm2"));
+    let fallback = r#"{"id":"300000000000000003","type":1}"#;
+    crate::api::state::ingest("CHANNEL_CREATE", fallback);
+    rig.after("MESSAGE_CREATE", r#"{"channel_id":"300000000000000003"}"#);
+    assert!(matches!(rig.before("equicord:keydown", &plain), Some(Verdict::Drop)));
+    rig.after("equicord:keydown", &plain);
+    rig.after(
+        "equicord:modifiers",
+        r#"{"ctrl":false,"alt":false,"shift":false,"meta":false}"#,
+    );
+    let opened = OPENED.lock().unwrap().clone();
+    assert_eq!(opened.len(), 2);
+    assert_eq!(opened[1], "discord://-/channels/@me/300000000000000003");
+    crate::api::state::reset();
+}
+
+#[test]
 fn a_keybind_takes_its_key_from_phoenix_with_dom_key_names() {
     static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut rig = Rig::new();
@@ -10225,6 +10420,8 @@ fn a_keybind_takes_its_key_from_phoenix_with_dom_key_names() {
         rig.before("equicord:keydown", &key("r", true, true)),
         Some(Verdict::Drop)
     ));
+    let repeat = key("r", true, true).replace("\"repeat\":false", "\"repeat\":true");
+    assert!(matches!(rig.before("equicord:keydown", &repeat), Some(Verdict::Drop)));
     assert_eq!(*TOASTS.lock().unwrap(), ["Failed to find a voice channel."]);
     rig.ui_action("RandomVoice", "keybind", "record-keybind", None);
     assert!(matches!(
@@ -10232,6 +10429,14 @@ fn a_keybind_takes_its_key_from_phoenix_with_dom_key_names() {
         Some(Verdict::Drop)
     ));
     assert_eq!(rig.storage("RandomVoice")["keybind"], json!(["Shift", "F9"]));
+    rig.ui_action("RandomVoice", "keybind", "record-keybind", None);
+    for (name, shift) in [("a", false), ("a", true), ("escape", false)] {
+        assert!(matches!(
+            rig.before("equicord:keydown", &key(name, false, shift)),
+            Some(Verdict::Drop)
+        ));
+        assert_eq!(rig.storage("RandomVoice")["keybind"], json!(["Shift", "F9"]));
+    }
     assert!(matches!(
         rig.before("equicord:keydown", &key("r", true, true)),
         Some(Verdict::Pass)
@@ -10269,11 +10474,15 @@ fn a_key_going_up_keeps_the_key_it_went_down_with() {
             .to_string()
     };
     rig.after("equicord:keydown", &key(Some("A"), true));
+    rig.after(
+        "equicord:keydown",
+        &key(Some("a"), false).replace("\"repeat\":false", "\"repeat\":true"),
+    );
     rig.after("equicord:keyup", &key(None, true));
     rig.after("equicord:keyup", &key(None, false));
     assert_eq!(
         *TOASTS.lock().unwrap(),
-        ["keydown A KeyA", "keyup A KeyA", "keyup a KeyA"]
+        ["keydown A KeyA", "keydown a KeyA", "keyup A KeyA", "keyup a KeyA"]
     );
     plugins::unregister("KeyboardSounds");
 }

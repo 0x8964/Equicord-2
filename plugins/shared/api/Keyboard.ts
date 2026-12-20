@@ -57,16 +57,19 @@ let stopPreventing: (() => void) | undefined;
 let stopListening: (() => void)[] = [];
 
 function dispatch(type: KeyboardEvent["type"], data: Equicord.KeyEvent, passive: boolean | null): boolean {
-    held = { ctrl: data.ctrl, alt: data.alt, shift: data.shift, meta: data.meta };
-    const [namedKey, namedCode] = named[data.key] ?? [];
+    const [namedKey, namedCode] = Object.hasOwn(named, data.key) ? named[data.key] : [];
     const fn = /^f\d+$/.test(data.key) ? data.key.toUpperCase() : undefined;
     // Phoenix's key up carries no keyChar, so it reuses what the key went down as.
     const [key, code] = type === "keyup" && pressed.get(data.key) || [
         data.key.length > 1 ? namedKey ?? fn ?? data.key : data.keyChar && !/[\u0000-\u001f\u007f]/.test(data.keyChar) ? data.keyChar : data.key,
         namedCode ?? fn ?? (/^[a-z]$/.test(data.key) ? `Key${data.key.toUpperCase()}` : /^\d$/.test(data.key) ? `Digit${data.key}` : ""),
     ];
-    if (type === "keydown") pressed.set(data.key, [key, code]);
-    else pressed.delete(data.key);
+    // Interceptors run ahead of queued modifier changes. Only the ordered notifications own this state.
+    if (passive !== false) {
+        held = { ctrl: data.ctrl, alt: data.alt, shift: data.shift, meta: data.meta };
+        if (type === "keyup") pressed.delete(data.key);
+        else if (!data.repeat || !pressed.has(data.key)) pressed.set(data.key, [key, code]);
+    }
     let prevented = false;
     const event: KeyboardEvent = {
         type,
@@ -116,6 +119,8 @@ function sync(): void {
     } else if (!listening) {
         for (const stop of stopListening) stop();
         stopListening = [];
+        held = { ctrl: false, alt: false, shift: false, meta: false };
+        pressed.clear();
     }
 }
 

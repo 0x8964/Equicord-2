@@ -377,14 +377,15 @@ definePlugin({
         streaks = {};
     },
 
+    async onReady() {
+        await loadTokens();
+        if (!token) return;
+        await migrate();
+        await fetchStreaks();
+        await backfillRecentActivity();
+    },
+
     gateway: {
-        async READY() {
-            await loadTokens();
-            if (!token) return;
-            await migrate();
-            await fetchStreaks();
-            await backfillRecentActivity();
-        },
         MESSAGE_CREATE(message: Record<string, any>) {
             if (message.author?.bot || !token) return;
 

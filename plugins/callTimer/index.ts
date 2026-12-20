@@ -158,8 +158,8 @@ definePlugin({
     settings,
     start: syncVoice,
     stop: disconnect,
+    onReady: syncVoice,
     gateway: {
-        READY: syncVoice,
         VOICE_STATE_UPDATE: voiceState,
     },
 });

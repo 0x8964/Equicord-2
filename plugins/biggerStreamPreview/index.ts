@@ -17,6 +17,12 @@ interface TrackedStream {
 const cleanups: (() => void)[] = [];
 const activeStreamsByUser = new Map<string, TrackedStream>();
 
+function trackStream(stream: TrackedStream): void {
+    activeStreamsByUser.delete(stream.ownerId);
+    if (activeStreamsByUser.size >= 512) activeStreamsByUser.delete(activeStreamsByUser.keys().next().value!);
+    activeStreamsByUser.set(stream.ownerId, stream);
+}
+
 function parseStreamKey(streamKey: string): TrackedStream | undefined {
     const parts = streamKey.split(":");
     if (parts[0] === "guild" && parts.length >= 4) {
@@ -126,16 +132,22 @@ definePlugin({
         activeStreamsByUser.clear();
     },
 
+    onReady() {
+        activeStreamsByUser.clear();
+    },
+
     gateway: {
         STREAM_CREATE(data: { stream_key?: string; }) {
             if (typeof data?.stream_key !== "string") return;
             const parsed = parseStreamKey(data.stream_key);
-            if (parsed) activeStreamsByUser.set(parsed.ownerId, parsed);
+            if (parsed) trackStream(parsed);
         },
         STREAM_DELETE(data: { stream_key?: string; }) {
             if (typeof data?.stream_key !== "string") return;
             const parsed = parseStreamKey(data.stream_key);
-            if (parsed) activeStreamsByUser.delete(parsed.ownerId);
+            if (parsed && activeStreamsByUser.get(parsed.ownerId)?.streamKey === parsed.streamKey) {
+                activeStreamsByUser.delete(parsed.ownerId);
+            }
         },
         VOICE_STATE_UPDATE(vs: { user_id?: string; channel_id?: string | null; guild_id?: string | null; self_stream?: boolean; }) {
             if (typeof vs?.user_id !== "string") return;
@@ -146,7 +158,7 @@ definePlugin({
                 const streamKey = guildId
                     ? `guild:${guildId}:${vs.channel_id}:${vs.user_id}`
                     : `call:${vs.channel_id}:${vs.user_id}`;
-                activeStreamsByUser.set(vs.user_id, {
+                trackStream({
                     streamKey,
                     guildId,
                     channelId: vs.channel_id,

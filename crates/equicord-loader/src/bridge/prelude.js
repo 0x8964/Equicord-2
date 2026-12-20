@@ -64,10 +64,10 @@
         }
     };
 
-    const listen = kind => (event, handler) => {
+    const listen = (kind, signal = false) => (event, handler) => {
         if (typeof event !== "string" || typeof handler !== "function") throw new TypeError("expected an event name and a function");
         const map = handlers[kind];
-        const entry = { handler, warned: false };
+        const entry = { handler, signal, warned: false };
         if (!map.has(event)) {
             map.set(event, new Set());
             host.subscribe(kind, event);
@@ -3189,6 +3189,7 @@
         start() {
             surfaceProviders.clear();
             surfaceProvidersRunning = true;
+            if (plugin.onReady) listen("after", true)("READY", plugin.onReady.bind(plugin));
             for (const kind of ["before", "after"]) {
                 const listed = (kind === "before" ? plugin.gatewayBefore : plugin.gateway) ?? {};
                 for (const [event, handler] of Object.entries(listed)) listen(kind)(event, handler.bind(plugin));
@@ -3311,12 +3312,17 @@
             }
             return changed ? JSON.stringify(value) : undefined;
         },
+        get needsReadyData() {
+            if (handlers.after.has("*")) return true;
+            for (const entry of handlers.after.get("READY") ?? []) if (!entry.signal) return true;
+            return false;
+        },
         after(event, json) {
             const wildcard = event.startsWith("equicord:out:")
                 ? (event === "equicord:out:*" ? [] : handlers.after.get("equicord:out:*") ?? [])
                 : (event.startsWith("equicord:") ? [] : handlers.after.get("*") ?? []);
             const listed = [...handlers.after.get(event) ?? [], ...wildcard];
-            for (const { handler } of listed) guard(event, () => handler(JSON.parse(json), event));
+            for (const { handler, signal } of listed) guard(event, () => signal ? handler() : handler(JSON.parse(json), event));
         },
         timer(id) {
             const timer = timers.get(id);

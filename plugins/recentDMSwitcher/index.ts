@@ -3,7 +3,7 @@ import { addKeyListener, KeyboardEvent, removeKeyListener } from "@api/Keyboard"
 import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
-import { openChannel, showToast } from "@utils/native";
+import { openChannel, openExternal, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const STORAGE_KEY = "RDMSwitch_history";
@@ -71,6 +71,7 @@ const settings = definePluginSettings({
         onAction(action: string) {
             if (action === "clear") {
                 recentDmIds = [];
+                isCyclingSessionActive = false;
                 cycleSnapshot = [];
                 cycleIndex = -1;
                 void DataStore.set(STORAGE_KEY, []);
@@ -108,22 +109,20 @@ function touchDm(channelId: string): void {
 
 function beginCycleSession() {
     if (isCyclingSessionActive) return;
-    isCyclingSessionActive = true;
-
     const currentId = SelectedChannelStore.getChannelId();
     cycleSnapshot = sanitizeIds([
         ...(currentId && isDmChannel(ChannelStore.getChannel(currentId)) ? [currentId] : []),
         ...recentDmIds,
     ]).filter(id => isDmChannel(ChannelStore.getChannel(id)));
 
-    cycleIndex = 0;
+    cycleIndex = cycleSnapshot.findIndex(id => id === currentId);
+    isCyclingSessionActive = cycleSnapshot.length > (cycleIndex === -1 ? 0 : 1);
 }
 
 function stepCycle(direction: 1 | -1) {
     if (!isCyclingSessionActive || cycleSnapshot.length === 0) return;
     const total = cycleSnapshot.length;
-    if (total <= 1) return;
-
+    if (cycleIndex === -1 && direction === -1) cycleIndex = 0;
     cycleIndex = (cycleIndex + direction + total) % total;
     const targetId = cycleSnapshot[cycleIndex];
     if (!targetId || !ChannelStore.getChannel(targetId)) return;
@@ -137,8 +136,10 @@ function endCycleSession() {
 
     if (cycleIndex >= 0 && cycleIndex < cycleSnapshot.length) {
         const selected = cycleSnapshot[cycleIndex];
-        if (selected) {
-            openChannel?.(selected);
+        if (selected && isDmChannel(ChannelStore.getChannel(selected))) {
+            if (!openChannel?.(selected) && /^\d{16,20}$/.test(selected)) {
+                openExternal?.(`discord://-/channels/@me/${selected}`);
+            }
             touchDm(selected);
         }
     }
@@ -148,13 +149,11 @@ function endCycleSession() {
 }
 
 function onKeyDown(e: KeyboardEvent) {
-    if (!e.ctrlKey) return;
-
-    if (e.key === "Tab") {
-        e.preventDefault();
-        if (!isCyclingSessionActive) beginCycleSession();
-        stepCycle(e.shiftKey ? -1 : 1);
-    }
+    if ((!openChannel && !openExternal) || !e.ctrlKey || e.altKey || e.metaKey || e.key !== "Tab") return;
+    beginCycleSession();
+    if (!isCyclingSessionActive) return;
+    e.preventDefault();
+    stepCycle(e.shiftKey ? -1 : 1);
 }
 
 function onKeyUp(e: KeyboardEvent) {
@@ -232,7 +231,12 @@ definePlugin({
             const next = recentDmIds.filter(x => x !== id);
             if (next.length !== recentDmIds.length) {
                 recentDmIds = next;
-                if (cycleIndex >= recentDmIds.length) cycleIndex = -1;
+                const removed = cycleSnapshot.indexOf(id);
+                if (removed !== -1) {
+                    cycleSnapshot.splice(removed, 1);
+                    if (removed <= cycleIndex) cycleIndex--;
+                    if (!cycleSnapshot.length) isCyclingSessionActive = false;
+                }
                 void DataStore.set(STORAGE_KEY, recentDmIds);
             }
         },

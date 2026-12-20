@@ -2196,6 +2196,12 @@ mod tests {
     fn changing_the_font_reuses_one_cell_per_family_up_to_the_cap() {
         assert_eq!(publish_font_family(&FONT_LOADER_FAMILY, "nobody sans"), Ok(()));
         let first = FONT_LOADER_FAMILY.load(Ordering::Acquire);
+        let started = std::time::Instant::now();
+        for _ in 0..10_000 {
+            publish_font_family(&FONT_LOADER_FAMILY, "nobody sans").unwrap();
+        }
+        eprintln!("10,000 cached family publications: {:?}", started.elapsed());
+        assert_eq!(FONT_LOADER_FAMILY.load(Ordering::Acquire), first);
         for index in 0..1000 {
             let _ = publish_font_family(&FONT_LOADER_FAMILY, &format!("nobody sans {index}"));
         }

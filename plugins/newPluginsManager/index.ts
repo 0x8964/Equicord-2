@@ -157,13 +157,11 @@ definePlugin({
         activeModal = undefined;
     },
 
-    gateway: {
-        READY() {
-            if (fallbackTimer !== undefined) {
-                clearTimeout(fallbackTimer);
-                fallbackTimer = undefined;
-            }
-            void checkForNewPlugins();
-        },
+    onReady() {
+        if (fallbackTimer !== undefined) {
+            clearTimeout(fallbackTimer);
+            fallbackTimer = undefined;
+        }
+        void checkForNewPlugins();
     },
 });

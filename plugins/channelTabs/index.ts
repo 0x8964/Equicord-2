@@ -322,6 +322,8 @@ function closeTabById(id: number): boolean {
             nextId = openTabs[fallbackIndex]?.id;
         }
         selectedTabId = nextId;
+        const next = getSelectedTab();
+        if (next && !isViewingViaBookmark) visitTab(next, false);
     }
     persistTabs();
     return true;
@@ -597,7 +599,8 @@ function handleKeybindAction(action: string, value?: string): void {
             cycleTabForwardKeybind: settings.store.cycleTabForwardKeybind,
             cycleTabBackwardKeybind: settings.store.cycleTabBackwardKeybind,
         };
-        const conflict = Object.entries(allKeybinds).find(([k, v]) => k !== settingKey && v === cleaned);
+        const shortcut = normalizeKeybind(cleaned);
+        const conflict = shortcut && Object.entries(allKeybinds).find(([k, v]) => k !== settingKey && normalizeKeybind(v) === shortcut);
         if (conflict) {
             keybindError = `This keybind is already used by: ${conflict[0]}`;
             showToast?.(keybindError, "warning");
@@ -780,46 +783,49 @@ function handleTabAction(action: string, valueOrChannelId?: string): void {
     }
 }
 
-function matchesKeybind(event: KeyboardEvent, keybindString: string): boolean {
-    const parts = keybindString.split("+");
-    const hasCtrl = parts.includes("CTRL");
-    const hasShift = parts.includes("SHIFT");
-    const hasAlt = parts.includes("ALT");
-    const mainKey = parts[parts.length - 1].toLowerCase();
-
-    const ctrlPressed = event.ctrlKey || event.metaKey;
-    const keyPressed = event.key.toLowerCase();
-    const modifiersMatch = hasCtrl === ctrlPressed && hasShift === event.shiftKey && hasAlt === event.altKey;
-
-    if (mainKey === "space") return modifiersMatch && keyPressed === " ";
-    return modifiersMatch && keyPressed === mainKey;
+function normalizeKeybind(value: string): string | undefined {
+    const parts = value.toUpperCase().split("+").map(part => part.trim() === "CONTROL" ? "CTRL" : part.trim());
+    const key = parts.pop();
+    const modifiers = ["CTRL", "SHIFT", "ALT"];
+    if (!key || modifiers.includes(key) || parts.some(part => !modifiers.includes(part))) return;
+    if (parts.length !== new Set(parts).size || !(parts.includes("CTRL") || parts.includes("ALT"))) return;
+    return [...modifiers.filter(part => parts.includes(part)), key].join("+");
 }
 
 function handleKeyDown(event: KeyboardEvent): void {
     // Phoenix does not say whether a text input has focus, so shortcuts run only with a modifier, as upstream does while typing.
-    if (!event.ctrlKey && !event.metaKey && !event.altKey) return;
+    if ((!event.ctrlKey && !event.metaKey && !event.altKey) || (event.ctrlKey && event.metaKey)) return;
+    const shortcut = [
+        (event.ctrlKey || event.metaKey) && "CTRL",
+        event.shiftKey && "SHIFT",
+        event.altKey && "ALT",
+        event.key === " " ? "SPACE" : event.key.toUpperCase(),
+    ].filter(Boolean).join("+");
 
-    if (settings.store.enableCloseTabShortcut && matchesKeybind(event, settings.store.closeTabKeybind)) {
+    if (settings.store.enableCloseTabShortcut && shortcut === normalizeKeybind(settings.store.closeTabKeybind)) {
+        if (selectedTabId === undefined) return;
+        if (event.repeat) return event.preventDefault();
+        if (openTabs.length <= 1) return;
         event.preventDefault();
-        if (selectedTabId !== undefined && openTabs.length > 1) closeTabById(selectedTabId);
+        closeTabById(selectedTabId);
         return;
     }
 
-    if (settings.store.enableNewTabShortcut && matchesKeybind(event, settings.store.newTabKeybind)) {
-        event.preventDefault();
+    if (settings.store.enableNewTabShortcut && shortcut === normalizeKeybind(settings.store.newTabKeybind)) {
         const cid = SelectedChannelStore.getChannelId();
-        if (cid) openChannelTab(cid, { switchToTab: true });
+        if (!cid) return;
+        event.preventDefault();
+        if (!event.repeat) openChannelTab(cid, { switchToTab: true });
         return;
     }
 
-    const forward = matchesKeybind(event, settings.store.cycleTabForwardKeybind);
-    if (settings.store.enableTabCycleShortcut && (forward || matchesKeybind(event, settings.store.cycleTabBackwardKeybind))) {
-        event.preventDefault();
-        const currentIndex = openTabs.findIndex(t => t.id === selectedTabId);
-        if (currentIndex !== -1 && openTabs.length > 1) {
-            visitTab(openTabs[(currentIndex + (forward ? 1 : openTabs.length - 1)) % openTabs.length]);
-        }
-    }
+    if (!settings.store.enableTabCycleShortcut || openTabs.length <= 1) return;
+    const forward = shortcut === normalizeKeybind(settings.store.cycleTabForwardKeybind);
+    if (!forward && shortcut !== normalizeKeybind(settings.store.cycleTabBackwardKeybind)) return;
+    const currentIndex = openTabs.findIndex(t => t.id === selectedTabId);
+    if (currentIndex === -1) return;
+    event.preventDefault();
+    visitTab(openTabs[(currentIndex + (forward ? 1 : openTabs.length - 1)) % openTabs.length]);
 }
 
 function openFromContext(event: Equicord.UiClickEvent): void {
