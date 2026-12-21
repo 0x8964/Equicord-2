@@ -47,11 +47,13 @@ just build
 
 Windows
 
+`just build` records the Release directory, source fingerprint and SHA-256 hashes of the loader, injector and both PDB files in `target/windows-release.json`. Use `just verify-release` to check them without starting Phoenix. Keep the same `CARGO_TARGET_DIR` across build, verification, installation and launch. The default is `target`.
+
 ```shell
 just inject
 ```
 
-Close Discord Phoenix first. `just uninject` removes it, and `just launch` starts Phoenix with Equicord loaded once.
+Close Discord Phoenix first. `just uninject` removes the installation. `just launch` starts Phoenix directly with the verified Release and refuses to start if a different `version.dll` could load first. The desktop shortcut uses the installed copy. Rebuilding alone leaves that copy unchanged.
 
 Linux
 

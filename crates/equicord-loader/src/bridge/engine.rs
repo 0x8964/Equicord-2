@@ -1821,7 +1821,16 @@ impl Engine {
     fn before(&mut self, event: &str, data: String, deadline: Instant) -> Verdict {
         let mut data = data;
         let mut changed = false;
-        for index in self.listeners("before", event) {
+        let mut listeners = self.listeners("before", event);
+        if event == "equicord:keydown" && listeners.len() > 1 {
+            // A recording or an active DM cycle gets first refusal before the general tab shortcuts.
+            listeners.sort_by_key(|&index| match self.loaded[index].plugin.name {
+                "RandomVoice" => 0,
+                "ChannelTabs" => 2,
+                _ => 1,
+            });
+        }
+        for index in listeners {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;

@@ -214,8 +214,7 @@ A string anchor survives a Phoenix update far more often than a byte pattern. Us
 
 ```sh
 pnpm --dir plugins run check
-pnpm --dir plugins run bundle
-cargo build --release
+just build
 ```
 
 Then start Phoenix as the [README](../README.md#running) says and turn the plugin on in Settings, Equicord, Plugins. What the plugin logs and every error it throws is in `equicord.log`.

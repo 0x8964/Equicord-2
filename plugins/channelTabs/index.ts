@@ -5,7 +5,7 @@ import { definePluginSettings } from "@api/Settings";
 import { ChannelStore, SelectedChannelStore, UserStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import { log } from "@utils/Logger";
-import { openExternal, showToast } from "@utils/native";
+import { openChannel, openExternal, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const PERSISTED_TABS_KEY = "ChannelTabs_openChannels_v2";
@@ -282,17 +282,23 @@ function openChannelTab(
 }
 
 function visitTab(tab: TabEntry | BookmarkEntry, updateSelection = true, isBookmark = false): void {
-    if (!openExternal) {
+    const special = SPECIAL_PAGES[tab.channelId];
+    const message = "messageId" in tab ? tab.messageId : undefined;
+    const guild = tab.guildId === "@me" ? null : tab.guildId;
+    const snowflake = /^\d{16,20}$/;
+    const opened = !special && snowflake.test(tab.channelId)
+        && (guild == null || snowflake.test(guild)) && (message == null || snowflake.test(message))
+        && openChannel?.(tab.channelId, guild, message);
+    if (!opened && !openExternal) {
         showToast?.("Opening a Discord link is unavailable on this build.", "warning");
         return;
     }
 
-    const special = SPECIAL_PAGES[tab.channelId];
     if (special) {
-        openExternal(`discord://-${special.route}`);
+        openExternal?.(`discord://-${special.route}`);
     } else {
-        const msgSuffix = "messageId" in tab && tab.messageId ? `/${tab.messageId}` : "";
-        openExternal(`discord://-/channels/${tab.guildId ?? "@me"}/${tab.channelId}${msgSuffix}`);
+        const msgSuffix = message ? `/${message}` : "";
+        if (!opened) openExternal?.(`discord://-/channels/${tab.guildId ?? "@me"}/${tab.channelId}${msgSuffix}`);
         if ("messageId" in tab && tab.messageId) delete tab.messageId;
     }
 
@@ -593,7 +599,12 @@ function handleKeybindAction(action: string, value?: string): void {
             cycleTabBackwardKeybind: settings.store.cycleTabBackwardKeybind,
         };
         const shortcut = normalizeKeybind(cleaned);
-        const conflict = shortcut && Object.entries(allKeybinds).find(([k, v]) => k !== settingKey && normalizeKeybind(v) === shortcut);
+        if (!shortcut) {
+            keybindError = "Use Ctrl or Alt and one key. Each modifier can appear only once.";
+            showToast?.(keybindError, "warning");
+            return;
+        }
+        const conflict = Object.entries(allKeybinds).find(([k, v]) => k !== settingKey && normalizeKeybind(v) === shortcut);
         if (conflict) {
             keybindError = `This keybind is already used by: ${conflict[0]}`;
             showToast?.(keybindError, "warning");

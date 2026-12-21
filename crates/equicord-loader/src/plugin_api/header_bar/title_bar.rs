@@ -251,7 +251,7 @@ core::arch::global_asm!(
     post = sym title_post,
 );
 
-fn entry(image: &Image) -> Result<usize, String> {
+pub(in crate::plugin_api) fn entry(image: &Image) -> Result<usize, String> {
     let at = locate(image)?;
     if !image.arm64 {
         arguments::forwards(image, at, ARGUMENTS).map_err(|refusal| refusal.describe("title bar"))?;

@@ -71,9 +71,7 @@ const settings = definePluginSettings({
         onAction(action: string) {
             if (action === "clear") {
                 recentDmIds = [];
-                isCyclingSessionActive = false;
-                cycleSnapshot = [];
-                cycleIndex = -1;
+                cancelCycle();
                 void DataStore.set(STORAGE_KEY, []);
                 showToast?.("Cleared RDMS history", "success");
             }
@@ -149,6 +147,11 @@ function endCycleSession() {
 }
 
 function onKeyDown(e: KeyboardEvent) {
+    if (isCyclingSessionActive && (e.altKey || e.metaKey || e.key === "Escape" || !e.ctrlKey)) {
+        if (e.key === "Escape") e.preventDefault();
+        cancelCycle();
+        return;
+    }
     if ((!openChannel && !openExternal) || !e.ctrlKey || e.altKey || e.metaKey || e.key !== "Tab") return;
     beginCycleSession();
     if (!isCyclingSessionActive) return;
@@ -158,7 +161,14 @@ function onKeyDown(e: KeyboardEvent) {
 
 function onKeyUp(e: KeyboardEvent) {
     // A key release can already report Ctrl up before the modifier notification arrives.
+    if (e.altKey || e.metaKey) return cancelCycle();
     if (!e.ctrlKey) endCycleSession();
+}
+
+function cancelCycle() {
+    isCyclingSessionActive = false;
+    cycleSnapshot = [];
+    cycleIndex = -1;
 }
 
 function getDisplayName(id: string): string {
@@ -211,9 +221,7 @@ definePlugin({
         removeKeyListener("keyup", onKeyUp);
         running = false;
         recentDmIds = [];
-        isCyclingSessionActive = false;
-        cycleSnapshot = [];
-        cycleIndex = -1;
+        cancelCycle();
     },
 
     onBeforeMessageSend(channelId: string) {
@@ -221,6 +229,7 @@ definePlugin({
     },
 
     gateway: {
+        "equicord:keyboard-reset": cancelCycle,
         MESSAGE_CREATE(data: Record<string, any>) {
             if (typeof data?.channel_id === "string" && !data.guild_id) {
                 touchDm(data.channel_id);

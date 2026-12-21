@@ -63,9 +63,9 @@ function parseIds(raw: string): string[] {
     return String(raw ?? "").split(/[,\s]+/).map(s => s.trim()).filter(Boolean);
 }
 
-function hydrateBlocked(): void {
+function setBlocked(relationships: { id?: string; user_id?: string; user?: { id?: string } }[]): void {
     discordBlocked.clear();
-    for (const rel of RelationshipStore.getBlocked()) {
+    for (const rel of relationships) {
         const id = rel?.id ?? rel?.user_id ?? rel?.user?.id;
         if (typeof id === "string") discordBlocked.add(id);
     }
@@ -116,7 +116,7 @@ function resolveGuildId(data: Record<string, any> | undefined): string | undefin
     return undefined;
 }
 
-function filterGuildPayload(g: Record<string, any>): boolean {
+function filterGuildPayload(g: Record<string, any>, blocked: (id?: string) => boolean): boolean {
     if (!g || typeof g !== "object") return false;
     const guildId = typeof g.id === "string" ? g.id : undefined;
     if (isGuildDisabled(guildId)) return false;
@@ -124,7 +124,7 @@ function filterGuildPayload(g: Record<string, any>): boolean {
     let changed = false;
 
     if (Array.isArray(g.members)) {
-        const filtered = g.members.filter((m: any) => !isLocallyBlocked(m?.user?.id ?? m?.user_id, guildId));
+        const filtered = g.members.filter((m: any) => !blocked(m?.user?.id ?? m?.user_id));
         if (filtered.length !== g.members.length) {
             g.members = filtered;
             changed = true;
@@ -132,7 +132,7 @@ function filterGuildPayload(g: Record<string, any>): boolean {
     }
 
     if (Array.isArray(g.presences)) {
-        const filtered = g.presences.filter((p: any) => !isLocallyBlocked(p?.user?.id, guildId));
+        const filtered = g.presences.filter((p: any) => !blocked(p?.user?.id));
         if (filtered.length !== g.presences.length) {
             g.presences = filtered;
             changed = true;
@@ -142,7 +142,7 @@ function filterGuildPayload(g: Record<string, any>): boolean {
     if (settings.store.hideVc && Array.isArray(g.voice_states)) {
         const blockedVcIds = new Set<string>();
         const filteredVs = g.voice_states.filter((vs: any) => {
-            if (isLocallyBlocked(vs?.user_id, guildId)) {
+            if (blocked(vs?.user_id)) {
                 if (typeof vs?.channel_id === "string") blockedVcIds.add(vs.channel_id);
                 return false;
             }
@@ -224,7 +224,7 @@ definePlugin({
     settings,
 
     start() {
-        hydrateBlocked();
+        setBlocked(RelationshipStore.getBlocked());
     },
 
     stop() {
@@ -233,12 +233,7 @@ definePlugin({
 
     gateway: {
         READY(data: { relationships?: { id?: string; type?: number; }[]; }) {
-            discordBlocked.clear();
-            if (Array.isArray(data?.relationships)) {
-                for (const r of data.relationships) {
-                    if (r?.type === 2 && typeof r.id === "string") discordBlocked.add(r.id);
-                }
-            }
+            if (Array.isArray(data?.relationships)) setBlocked(data.relationships.filter(r => r?.type === 2));
         },
         RELATIONSHIP_ADD(r: { id?: string; type?: number; }) {
             if (typeof r?.id === "string") {
@@ -255,13 +250,15 @@ definePlugin({
         READY(data: Record<string, any>) {
             if (!data) return;
             let changed = false;
-            if (Array.isArray(data.relationships)) {
-                discordBlocked.clear();
-                for (const r of data.relationships) {
-                    if (r?.type === 2 && typeof r.id === "string") discordBlocked.add(r.id);
-                }
+            const explicit = new Set(parseIds(settings.store.usersToBlock));
+            const hideBlocked = settings.store.hideBlockedUsers;
+            const hasRelationships = Array.isArray(data.relationships);
+            const blocked = (id?: string) => !!id && (explicit.has(id)
+                || (hideBlocked && (hasRelationships ? discordBlocked.has(id) : isDiscordBlocked(id))));
+            if (hasRelationships) {
+                setBlocked(data.relationships.filter((r: any) => r?.type === 2));
                 const filteredRels = data.relationships.filter((r: any) => {
-                    if (r?.type === 1 && isExplicitlyBlocked(r?.id)) return false;
+                    if (r?.type === 1 && explicit.has(r.id)) return false;
                     return true;
                 });
                 if (filteredRels.length !== data.relationships.length) {
@@ -270,7 +267,7 @@ definePlugin({
                 }
             }
             if (Array.isArray(data.presences)) {
-                const filteredPres = data.presences.filter((p: any) => !isLocallyBlocked(p?.user?.id));
+                const filteredPres = data.presences.filter((p: any) => !blocked(p?.user?.id));
                 if (filteredPres.length !== data.presences.length) {
                     data.presences = filteredPres;
                     changed = true;
@@ -279,7 +276,7 @@ definePlugin({
             if (Array.isArray(data.private_channels)) {
                 const filtered = data.private_channels.filter((ch: any) => {
                     if (ch?.type === 1 && Array.isArray(ch.recipients) && ch.recipients.length === 1) {
-                        return !isLocallyBlocked(ch.recipients[0]?.id);
+                        return !blocked(ch.recipients[0]?.id);
                     }
                     return true;
                 });
@@ -290,13 +287,13 @@ definePlugin({
             }
             if (Array.isArray(data.guilds)) {
                 for (const g of data.guilds) {
-                    if (filterGuildPayload(g)) changed = true;
+                    if (filterGuildPayload(g, blocked)) changed = true;
                 }
             }
             if (changed) return data;
         },
         GUILD_CREATE(g: Record<string, any>) {
-            if (filterGuildPayload(g)) return g;
+            if (filterGuildPayload(g, id => isLocallyBlocked(id))) return g;
         },
         GUILD_MEMBER_LIST_UPDATE(data: Record<string, any>) {
             if (!data || !Array.isArray(data.ops)) return;

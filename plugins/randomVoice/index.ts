@@ -120,7 +120,8 @@ function addPressedModifiers(event: KeyboardEvent, keys: string[]) {
 
 function canBind(event: KeyboardEvent) {
     // Phoenix does not report text focus. Shift alone must still allow typing capital letters.
-    return event.ctrlKey || event.altKey || event.metaKey || (event.shiftKey && event.key.length > 1);
+    return event.ctrlKey || event.altKey || event.metaKey || (event.shiftKey && !!event.code
+        && !/^(?:Key|Digit)/.test(event.code) && event.key.length > 1);
 }
 
 function normalizeKey(key: string) {
@@ -380,6 +381,7 @@ definePlugin({
     },
 
     gateway: {
+        "equicord:keyboard-reset": stopRecording,
         READY(data: Record<string, any>) {
             userChannelMap.clear();
             const meId = String(data?.user?.id ?? UserStore.getCurrentUser()?.id ?? "");

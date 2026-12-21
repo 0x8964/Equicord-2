@@ -2805,6 +2805,35 @@ fn sticker_blocker_at_someone_sed_enhanced_and_message_burst() {
 }
 
 #[test]
+fn ready_filters_use_the_new_relationships_and_keep_exempt_guilds() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::api::state::ingest("READY", r#"{"relationships":[{"id":"1","type":2}]}"#);
+    settings_model::put("plugins.ClientSideBlock.usersToBlock", json!("explicit"));
+    settings_model::put("plugins.ClientSideBlock.guildBlackList", json!("exempt"));
+    rig.builtin("ClientSideBlock");
+    rig.builtin("Declutter");
+    let members = json!([{"user":{"id":"1","collectibles":{"nameplate":"sample"}}},
+        {"user_id":"explicit"}, {"user_id":"blocked"}]);
+    let ready = json!({
+        "relationships": [{"id":"blocked","type":2}],
+        "guilds": [{"id":"included","members": members}, {"id":"exempt","members":members}]
+    });
+    let Some(Verdict::Replace(out)) = rig.before("READY", &ready.to_string()) else {
+        panic!("expected filtered guilds");
+    };
+    let data: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        data["guilds"][0]["members"],
+        json!([{"user":{"id":"1","collectibles":{"nameplate":null}}}])
+    );
+    assert_eq!(data["guilds"][1]["members"].as_array().unwrap().len(), 3);
+    settings_model::remove("plugins.ClientSideBlock.usersToBlock");
+    settings_model::remove("plugins.ClientSideBlock.guildBlackList");
+    crate::api::state::reset();
+}
+
+#[test]
 fn gateway_before_ready_stays_under_budget_with_all_plugins_enabled() {
     let mut rig = Rig::new();
     let _rest = rig.record_rest();
@@ -2877,7 +2906,10 @@ fn gateway_before_ready_stays_under_budget_with_all_plugins_enabled() {
         "Track Title"
     );
 
-    // Guard against hitting the 100ms BEFORE_LIMIT in release builds (debug builds are slower, so warn if > 80ms).
+    assert!(
+        elapsed < before_limit("READY"),
+        "READY missed the host deadline: {elapsed:?}"
+    );
     let log = std::fs::read_to_string(rig.home.join("equicord.log")).unwrap_or_default();
     assert!(
         !log.contains("took too long"),
@@ -5881,6 +5913,68 @@ fn message_accessory_factory_ids_are_shared_and_replacements_keep_position() {
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].meta["node"]["text"], "next");
     assert_eq!(entries[1].meta["label"], "targeted");
+}
+
+#[test]
+fn game_activity_toggle_updates_and_removes_its_header_fallback() {
+    use crate::plugin_api::extensions::visible_for_slot;
+    let mut rig = Rig::new();
+    let rest = rig.record_rest();
+    crate::api::state::ingest("READY", r#"{"user_settings":{"show_current_game":true}}"#);
+    crate::plugin_api::user_area::with_header_fallback(|| rig.builtin("GameActivityToggle"));
+    rig.pump();
+    let button = |slot| {
+        visible_for_slot(slot)
+            .into_iter()
+            .find(|e| e.id == "game-activity-toggle")
+    };
+    assert!(button("user_area").is_none());
+    assert_eq!(button("header_bar").unwrap().meta["tooltip"], "Disable Game Activity");
+    rig.click("header_bar", "GameActivityToggle", "game-activity-toggle", json!({}));
+    assert_eq!(button("header_bar").unwrap().meta["tooltip"], "Enable Game Activity");
+    assert!(rest.lock().unwrap().iter().any(|r| r["method"] == "PATCH"
+        && r["path"] == "/users/@me/settings"
+        && r["body"]["show_current_game"] == false));
+    rig.disable("GameActivityToggle");
+    assert!(button("header_bar").is_none());
+    let _ = crate::api::gateway::drain_queued_sends();
+    crate::api::state::reset();
+}
+
+#[test]
+fn helper_accessories_are_scoped_to_the_current_session_and_guild() {
+    use crate::api::state::{ingest, reset};
+    use crate::plugin_api::{extensions::visible_for_slot, message_accessories::resolve};
+    let mut rig = Rig::new();
+    reset();
+    rig.builtin("CallTimer");
+    rig.builtin("EquicordHelper");
+    let render = || {
+        resolve(
+            300000000000000001,
+            300000000000000002,
+            visible_for_slot("message_accessory"),
+            || None,
+        )
+        .into_iter()
+        .filter_map(|child| child.entry)
+        .map(|entry| entry.meta["node"].clone())
+        .collect::<Vec<_>>()
+    };
+    ingest(
+        "MESSAGE_CREATE",
+        r#"{"id":"300000000000000002","channel_id":"300000000000000001","guild_id":"1173279886065029291","content":"disable `CallTimer`"}"#,
+    );
+    assert!(render().is_empty());
+    rig.pump();
+    let nodes = render();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["children"][0]["action"], "toggle:CallTimer");
+    ingest("READY", r#"{"user":{"id":"1"}}"#);
+    assert!(render().is_empty());
+    rig.pump();
+    assert!(render().is_empty());
+    reset();
 }
 
 #[test]
@@ -10405,6 +10499,7 @@ fn resetting_one_channel_tab_shortcut_cannot_duplicate_another() {
     settings_model::put("plugins.ChannelTabs.newTabKeybind", json!("Control + W"));
     rig.builtin("ChannelTabs");
     rig.ui_action("ChannelTabs", "keybindsSection", "kb-reset:close", None);
+    rig.ui_action("ChannelTabs", "keybindsSection", "kb:close", Some("Ctrl+Control+J"));
     assert_eq!(
         settings_model::value("plugins.ChannelTabs.closeTabKeybind"),
         Some(json!("CTRL+K"))
@@ -10418,6 +10513,7 @@ fn channel_tab_keybinds_normalize_modifiers_and_close_once_per_press() {
     use crate::plugin_api::extensions::{clear_active_channel, record_active_channel};
     static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut rig = Rig::new();
+    plugins::natives::register("openChannel", |_| Ok(json!(false)));
     plugins::natives::register("openExternal", |args| {
         OPENED.lock().unwrap().push(args[0].as_str().unwrap().to_owned());
         Ok(Value::Null)
@@ -10466,6 +10562,59 @@ fn channel_tab_keybinds_normalize_modifiers_and_close_once_per_press() {
             .count(),
         2
     );
+}
+
+#[test]
+fn dm_cycle_takes_precedence_cancels_on_focus_loss_and_falls_back_to_tabs() {
+    use crate::plugin_api::extensions::{clear_active_channel, record_active_channel};
+    static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    plugins::natives::register("openChannel", |args| {
+        OPENED.lock().unwrap().push(args[0].as_str().unwrap().to_owned());
+        Ok(json!(true))
+    });
+    settings_model::put("plugins.ChannelTabs.newTabKeybind", json!("CTRL+T"));
+    settings_model::set("plugins.ChannelTabs.enableTabCycleShortcut", true);
+    rig.builtin("ChannelTabs");
+    rig.builtin("RecentDMSwitcher");
+    rig.pump();
+    let tab = r#"{"key":"tab","keyChar":null,"ctrl":true,"alt":false,"shift":false,"meta":false}"#;
+    for channel in 300000000000000001..=300000000000000002 {
+        record_active_channel(channel);
+        assert!(matches!(
+            rig.before("equicord:keydown", &tab.replace("tab", "t")),
+            Some(Verdict::Drop)
+        ));
+    }
+    clear_active_channel();
+    assert!(matches!(rig.before("equicord:keydown", tab), Some(Verdict::Drop)));
+    assert_eq!(*OPENED.lock().unwrap(), ["300000000000000001"]);
+    OPENED.lock().unwrap().clear();
+    let dm = "300000000000000003";
+    crate::api::state::ingest("CHANNEL_CREATE", &json!({"id":dm,"type":1}).to_string());
+    rig.after("MESSAGE_CREATE", &json!({"channel_id":dm}).to_string());
+    assert!(matches!(rig.before("equicord:keydown", tab), Some(Verdict::Drop)));
+    rig.after("equicord:keydown", tab);
+    rig.after(
+        "equicord:modifiers",
+        r#"{"ctrl":false,"alt":true,"shift":false,"meta":false}"#,
+    );
+    assert!(OPENED.lock().unwrap().is_empty());
+    for cancelled in [true, false] {
+        assert!(matches!(rig.before("equicord:keydown", tab), Some(Verdict::Drop)));
+        rig.after("equicord:keydown", tab);
+        assert!(OPENED.lock().unwrap().is_empty());
+        if cancelled {
+            rig.after("equicord:keyboard-reset", "{}");
+        }
+        rig.after("equicord:keyup", &tab.replace("true", "false"));
+        assert_eq!(OPENED.lock().unwrap().len(), usize::from(!cancelled));
+    }
+    assert_eq!(*OPENED.lock().unwrap(), [dm]);
+    settings_model::remove("plugins.ChannelTabs.enableTabCycleShortcut");
+    settings_model::remove("plugins.ChannelTabs.newTabKeybind");
+    crate::api::state::reset();
 }
 
 #[test]

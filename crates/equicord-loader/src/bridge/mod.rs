@@ -351,7 +351,7 @@ const DROPS_REPORTED_EVERY: Duration = Duration::from_secs(10);
 fn send_after(event: &str, data: &str) -> bool {
     // A second keydown interceptor must not overtake the previous key or modifier release.
     let enqueue = match event {
-        "equicord:keydown" | "equicord:keyup" | "equicord:modifiers" => send_priority,
+        "equicord:keydown" | "equicord:keyup" | "equicord:modifiers" | "equicord:keyboard-reset" => send_priority,
         _ => send,
     };
     queue_after(event, data, enqueue)

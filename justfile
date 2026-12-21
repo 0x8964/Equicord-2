@@ -19,9 +19,19 @@ bundle:
 check-plugins:
     pnpm --dir plugins run check
 
-# Bundle the plugins, then build the injector and the loader in release mode
+[unix]
 build: bundle
-    cargo build --release
+    cargo build --release --workspace --locked
+
+# Build and record the Windows Release pair
+[windows]
+build: bundle
+    node scripts/windows-release.mjs build
+
+# Check the Windows Release pair without starting Phoenix
+[windows]
+verify-release:
+    node scripts/windows-release.mjs verify
 
 # Bundle the plugins, then build the injector and the loader in debug mode
 build-dev: bundle
@@ -31,23 +41,22 @@ build-dev: bundle
 [unix]
 [positional-arguments]
 launch *args:
-    target/release/equicord-inject "$@"
+    "${CARGO_TARGET_DIR:-target}/release/equicord-inject" "$@"
 
 # Start Discord Phoenix once with the loader from the last release build
 [windows]
 launch:
-    target\release\equicord-inject.exe
+    node scripts/windows-release.mjs launch
 
 # Build, then launch
 [unix]
 [positional-arguments]
 build-launch *args: build
-    target/release/equicord-inject "$@"
+    "${CARGO_TARGET_DIR:-target}/release/equicord-inject" "$@"
 
 # Build, then launch
 [windows]
-build-launch: build
-    target\release\equicord-inject.exe
+build-launch: build launch
 
 # Same as build-launch, with a debug build
 [unix]
@@ -63,17 +72,16 @@ dev: build-dev
 # Install the loader from the last release build into Discord Phoenix (Windows)
 [windows]
 inject:
-    {{ if path_exists(justfile_directory() / "target/release/equicord-inject.exe") == "true" { "" } else { error("No release build. Run just build-inject") } }}target\release\equicord-inject.exe --install
+    node scripts/windows-release.mjs install
 
 # Build, then inject (Windows)
 [windows]
-build-inject: build
-    target\release\equicord-inject.exe --install
+build-inject: build inject
 
 # Remove the installed loader (Windows)
 [windows]
 uninject:
-    cargo run --release -p equicord-inject -- --uninstall
+    node scripts/windows-release.mjs uninstall
 
 # Run equicord-devkit, a separate workspace. Pass the Discord binary
 [unix]

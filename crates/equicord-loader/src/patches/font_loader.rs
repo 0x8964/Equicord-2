@@ -48,6 +48,7 @@ static FONT_ADD_FONTS: AtomicUsize = AtomicUsize::new(0);
 static FONT_ALLOC: AtomicUsize = AtomicUsize::new(0);
 static FONT_PENDING: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static FONT_PENDING_READY: AtomicBool = AtomicBool::new(false);
+static FONT_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
 static TEXT_SYSTEM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static PREVIOUS_UI: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
 static PREVIOUS_CODE: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
@@ -80,7 +81,7 @@ const BUILTIN_FONT_FAMILIES: [&str; 19] = [
     "fantasy",
 ];
 
-const UI_FONT_FAMILIES: [&str; 21] = [
+const UI_FONT_FAMILIES: [&str; 25] = [
     "gg sans",
     ".SystemUIFont",
     ".SystemFont",
@@ -90,6 +91,10 @@ const UI_FONT_FAMILIES: [&str; 21] = [
     "ABC Ginto Nord",
     "ABC Ginto Discord Nord",
     "ABC Ginto Normal",
+    "ABC Ginto",
+    "ABC Ginto Discord",
+    "ABC Ginto Discord Normal",
+    "Segoe UI Variable",
     "Segoe UI",
     "Noto Sans",
     "Roboto",
@@ -527,12 +532,20 @@ fn publish_stack(target: &Mutex<FontStack>, stack: &[String]) -> bool {
 fn mark_font_failed(family: &str, failed: bool) {
     let mut guard = FONT_FAILED.lock().unwrap_or_else(|e| e.into_inner());
     let set = guard.get_or_insert_with(HashSet::new);
-    if failed {
-        if set.len() < MOST_FONT_FAMILIES {
-            set.insert(family.to_ascii_lowercase());
-        }
+    let changed = if failed {
+        set.len() < MOST_FONT_FAMILIES && set.insert(family.to_ascii_lowercase())
     } else {
-        set.remove(&family.to_ascii_lowercase());
+        set.remove(&family.to_ascii_lowercase())
+    };
+    drop(guard);
+    if changed {
+        request_font_refresh();
+    }
+}
+
+fn request_font_refresh() {
+    if !FONT_CACHE_DIRTY.swap(true, Ordering::AcqRel) && SETTINGS_LISTENER.load(Ordering::Acquire) {
+        gpui::redraw_workspace();
     }
 }
 
@@ -822,6 +835,7 @@ fn ensure_font_face_registered(rule: styles::FontFaceRule) {
                         .unwrap_or_else(|e| e.into_inner())
                         .get_or_insert_with(HashMap::new)
                         .insert(family.to_ascii_lowercase(), local);
+                    request_font_refresh();
                 } else {
                     mark_font_failed(&family, true);
                 }
@@ -1008,12 +1022,17 @@ fn sync_font_loader_state() {
         }
     }
     refresh_theme_font_active();
+    if ui_changed || code_changed || aliases_changed || before != after {
+        request_font_refresh();
+    }
+}
+
+fn invalidate_font_cache() {
     let (text_system, add_fonts) = (
         TEXT_SYSTEM.load(Ordering::Acquire),
         FONT_ADD_FONTS.load(Ordering::Acquire),
     );
-    if text_system.is_null() || add_fonts == 0 || (!ui_changed && !code_changed && !aliases_changed && before == after)
-    {
+    if text_system.is_null() || add_fonts == 0 || !FONT_CACHE_DIRTY.swap(false, Ordering::AcqRel) {
         return;
     }
     // Windows keep the font ids they resolved until add_fonts bumps the text system's generation.
@@ -1111,12 +1130,15 @@ pub(crate) fn gpui_shared_str(family: &str) -> Option<[u8; 24]> {
     if family.len() > MAX_FONT_FAMILY_BYTES {
         return None;
     }
-    let interned = CSS_FAMILY_NAMES.get(family).ok()?;
+    Some(static_family(CSS_FAMILY_NAMES.get(family).ok()?))
+}
+
+fn static_family(interned: &'static str) -> [u8; 24] {
     let mut raw = [0u8; 24];
     raw[0] = 0x18;
     raw[8..16].copy_from_slice(&(interned.as_ptr() as usize).to_le_bytes());
     raw[16..24].copy_from_slice(&interned.len().to_le_bytes());
-    Some(raw)
+    raw
 }
 
 pub(crate) fn ensure_css_font_registered(family: &str) {
@@ -1359,6 +1381,67 @@ fn readable_family_in_detour(raw: &[u8; 24]) -> Option<&str> {
     readable_family(raw)
 }
 
+// A cached style can skip several themes. Give each (original, replacement) its own static
+// string so copies retain the original face even when UI and code share a replacement.
+#[derive(Default)]
+struct ComputedFamilies {
+    originals: HashMap<[u8; 24], [u8; 24]>,
+    replacements: HashMap<[u8; 24], HashMap<&'static str, [u8; 24]>>,
+}
+
+static COMPUTED: LazyLock<Mutex<ComputedFamilies>> = LazyLock::new(Mutex::default);
+
+fn original_family(raw: [u8; 24]) -> [u8; 24] {
+    if raw[0] != 0x18 {
+        return raw;
+    }
+    COMPUTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .originals
+        .get(&raw)
+        .copied()
+        .unwrap_or(raw)
+}
+
+fn computed_family(original: [u8; 24], name: &str) -> Option<[u8; 24]> {
+    if name.is_empty() || name.len() > MAX_FONT_FAMILY_BYTES || readable_family(&original).is_none() {
+        return None;
+    }
+    let mut families = COMPUTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(raw) = families.replacements.get(&original).and_then(|names| names.get(name)) {
+        return Some(*raw);
+    }
+    if families.originals.len() >= MOST_FONT_FAMILIES * MOST_FONT_FAMILIES {
+        return None;
+    }
+    let name: &'static str = Box::leak(name.into());
+    let raw = static_family(name);
+    families.replacements.entry(original).or_default().insert(name, raw);
+    families.originals.insert(raw, original);
+    Some(raw)
+}
+
+fn planned_family<'a>(family: &str, plan: &FamilyPlan<'a>, restored: bool) -> Option<&'a str> {
+    // The saved face is authoritative even when a previous theme used the same name.
+    if restored && is_code_font(family) {
+        return plan.code;
+    }
+    if restored && is_ui_font(family) {
+        return plan.ui;
+    }
+    replacement(family, plan)
+}
+
+fn styled_family(raw: [u8; 24], plan: &FamilyPlan<'_>) -> Option<[u8; 24]> {
+    let original = original_family(raw);
+    let family = readable_family(&original)?;
+    let Some(next) = planned_family(family, plan, original != raw) else {
+        return (original != raw).then_some(original);
+    };
+    computed_family(original, &resolve_alias_or_self(next)).or(Some(original))
+}
+
 /// Write the theme family into one computed `TextStyle` when that field is a 24-byte `SharedString`.
 pub(crate) fn apply_computed_font(style: *mut u8, offset: usize) {
     if style.is_null() || !THEME_FONT_ACTIVE.load(Ordering::Acquire) || theme_fonts_disabled() {
@@ -1372,15 +1455,7 @@ pub(crate) fn apply_computed_font(style: *mut u8, offset: usize) {
     let Some(raw) = (unsafe { copy_family(style.add(offset)) }) else {
         return;
     };
-    let Some(family) = readable_family(&raw) else {
-        return;
-    };
-    let plan = current_plan();
-    let Some(next) = replacement(family, &plan) else {
-        return;
-    };
-    let resolved = resolve_alias_or_self(next);
-    let Some(shared) = gpui_shared_str(&resolved) else {
+    let Some(shared) = styled_family(raw, &current_plan()) else {
         return;
     };
     if shared == raw {
@@ -1413,6 +1488,9 @@ fn stack_for_replacement(next: &str, plan: &FamilyPlan<'_>) -> Option<FontStack>
 }
 
 pub(crate) fn flush_pending_fonts() {
+    if FONT_CACHE_DIRTY.load(Ordering::Acquire) {
+        invalidate_font_cache();
+    }
     if !FONT_PENDING_READY.load(Ordering::Acquire) {
         return;
     }
@@ -1494,26 +1572,37 @@ extern "C-unwind" fn resolve_font_detour(text_system: *const c_void, font: *cons
         }
         // SAFETY: the validated font starts with a live SharedString.
         let raw = unsafe { copy_family(font.cast()) }?;
-        let family = readable_family_in_detour(&raw)?;
+        let original = original_family(raw);
+        let family = readable_family_in_detour(&original)?;
         let plan = current_plan();
-        let next = replacement(family, &plan).or_else(|| {
+        let next = planned_family(family, &plan, original != raw).or_else(|| {
             [plan.ui, plan.code]
                 .into_iter()
                 .flatten()
                 .find(|&primary| primary == family)
-        })?;
-        let stack = stack_for_replacement(next, &plan);
-        Some((next, stack))
+        });
+        Some((
+            next.map(|name| (name, stack_for_replacement(name, &plan))),
+            (original != raw).then_some(original),
+        ))
     })
     .ok()
     .flatten();
-    if let Some((next, stack)) = planned {
+    let Some((replacement, original)) = planned else {
+        return resolve(text_system, font);
+    };
+    if let Some((next, stack)) = replacement {
         let single = [next];
         let candidates = stack.as_deref().unwrap_or(&single);
         // SAFETY: the caller's borrow remains live and the trampoline receives only borrowed copies.
         if let Some(result) = unsafe { resolve_candidates(resolve, text_system, font, candidates) } {
             return result;
         }
+    }
+    if let Some(original) = original {
+        // SAFETY: this is the inline or static family saved before the computed style was changed.
+        let scratch = unsafe { NativeFont::with_family(font, original) };
+        return resolve(text_system, &scratch);
     }
     resolve(text_system, font)
 }
@@ -2070,6 +2159,49 @@ mod tests {
         assert_eq!(replacement("Other Mono", &plan), Some("Lilex"));
         assert_eq!(replacement("Other UI", &plan), Some("Tilt Neon"));
         assert_eq!(replacement("Unrelated", &plan), None);
+    }
+
+    #[test]
+    fn computed_styles_keep_their_original_ui_and_code_faces_across_skipped_themes() {
+        let shared = FamilyPlan {
+            ui: Some("Tilt Neon"),
+            code: Some("Tilt Neon"),
+            last_ui: None,
+            last_code: None,
+        };
+        let changed = FamilyPlan {
+            ui: Some("Inter"),
+            code: Some("Lilex"),
+            last_ui: Some("Other"),
+            last_code: Some("Other"),
+        };
+        let cleared = FamilyPlan {
+            ui: None,
+            code: None,
+            last_ui: Some("Inter"),
+            last_code: Some("Lilex"),
+        };
+        for (face, expected) in [("ABC Ginto Discord", "Inter"), ("Consolas", "Lilex")] {
+            let original = gpui_inline_shared_str(face).unwrap();
+            let cached = styled_family(original, &shared).unwrap();
+            assert_eq!(readable_family(&cached), Some("Tilt Neon"));
+            assert_eq!(styled_family(original, &shared), Some(cached));
+            let updated = styled_family(cached, &changed).unwrap();
+            assert_eq!(readable_family(&updated), Some(expected));
+            assert_eq!(styled_family(cached, &cleared), Some(original));
+            assert_eq!(styled_family(updated, &cleared), Some(original));
+            let stock = FamilyPlan {
+                last_ui: Some(face),
+                last_code: Some(face),
+                ..cleared
+            };
+            assert_eq!(styled_family(cached, &stock), Some(original));
+        }
+        assert_eq!(styled_family([0x19; 24], &shared), None);
+        assert_eq!(
+            styled_family(gpui_inline_shared_str("Tilt Neon").unwrap(), &cleared),
+            None
+        );
     }
 
     #[test]

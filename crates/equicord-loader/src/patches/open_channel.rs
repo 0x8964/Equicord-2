@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use iced_x86::Mnemonic;
+use iced_x86::{Mnemonic, OpKind, Register};
 use serde_json::Value;
 
 use super::locate::{functions_referencing, read_u32, x86_code, x86_entry};
@@ -16,6 +16,7 @@ use crate::utils::image::{Callees, Image};
 
 const WORKSPACE: &str = "discord_desktop_workspace::workspace::Workspace";
 const LINK: &[u8] = b"discord_desktop_workspace::nav::channel_links::<impl discord_desktop_workspace::workspace::Workspace>::open_channel_link::{{closure}}";
+const LINK_AS: &[u8] = b"discord_desktop_workspace::nav::channel_links::<impl discord_desktop_workspace::workspace::Workspace>::open_channel_link_as::{{closure}}";
 
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static UPDATE: AtomicUsize = AtomicUsize::new(0);
@@ -65,18 +66,74 @@ fn caller_functions(image: &Image, function: usize) -> Vec<usize> {
     callers
 }
 
-fn locate(image: &Image) -> Result<Found, String> {
-    let mut opens: Vec<usize> = Vec::new();
-    for mut function in functions_referencing(image, LINK) {
-        while let [caller] = caller_functions(image, function)[..] {
+fn link_entry(image: &Image, anchor: &[u8]) -> Result<usize, String> {
+    let mut opens = Vec::new();
+    for mut function in functions_referencing(image, anchor) {
+        for depth in 0..=8 {
+            let [caller] = caller_functions(image, function)[..] else {
+                opens.push(function);
+                break;
+            };
+            if depth == 8 {
+                return Err("channel link caller chain exceeds eight levels".into());
+            }
             function = caller;
         }
-        opens.push(function);
     }
+    opens.sort_unstable();
     opens.dedup();
     let [open] = opens[..] else {
         return Err(format!("open_channel_link not unique ({} matches)", opens.len()));
     };
+    Ok(open)
+}
+
+fn open_entry(image: &Image) -> Result<usize, String> {
+    if !image.find(LINK).is_empty() || crate::utils::arguments::abi(image) != Ok(crate::utils::arguments::Abi::Win64) {
+        return x86_entry(image, link_entry(image, LINK)?, 8);
+    }
+    let shared = x86_entry(image, link_entry(image, LINK_AS)?, 9)?;
+    let wrappers = caller_functions(image, shared);
+    let [first, second] = wrappers[..] else {
+        return Err(format!(
+            "open_channel_link_as has {} callers, expected two",
+            wrappers.len()
+        ));
+    };
+    // Both wrappers supply the extra 'picked' flag between the message and context arguments.
+    let picked = |wrapper| -> Result<u8, String> {
+        x86_entry(image, wrapper, 8)?;
+        let (_, end) = image.function_bounds(wrapper).ok_or("link wrapper bounds missing")?;
+        let code = x86_code(image, wrapper, end);
+        let calls = image.calls_in(wrapper, end);
+        let [(_, target)] = calls[..] else {
+            return Err("link wrapper has no unique call".into());
+        };
+        let Some([flag, call]) = code.windows(2).find(|pair| pair[1].mnemonic() == Mnemonic::Call) else {
+            return Err("link wrapper call missing".into());
+        };
+        if target != shared
+            || call.near_branch_target() as usize != shared
+            || flag.mnemonic() != Mnemonic::Mov
+            || flag.op0_kind() != OpKind::Memory
+            || flag.memory_base() != Register::RSP
+            || flag.memory_index() != Register::None
+            || flag.memory_displacement64() != 0x30
+            || flag.op1_kind() != OpKind::Immediate8
+        {
+            return Err("link wrapper does not supply the seventh argument".into());
+        }
+        Ok(flag.immediate8())
+    };
+    match (picked(first)?, picked(second)?) {
+        (0, 1) => Ok(first),
+        (1, 0) => Ok(second),
+        _ => Err("ordinary and picked channel links are ambiguous".into()),
+    }
+}
+
+fn locate(image: &Image) -> Result<Found, String> {
+    let open = open_entry(image)?;
     let file = b"ops/navigation.rs";
     let logged = image.functions_at_column(file, 44);
     let mut selects = image.functions_at_column(file, 26);
@@ -97,7 +154,7 @@ fn locate(image: &Image) -> Result<Found, String> {
     Ok(Found {
         show: x86_entry(image, show, 5)?,
         open,
-        update: locate_update(image)?,
+        update: x86_entry(image, locate_update(image)?, 6)?,
     })
 }
 
@@ -250,6 +307,9 @@ pub fn install(image: &Image) -> String {
         Ok(_) => {
             natives::register("openChannel", |args| {
                 let target = parse(args)?;
+                if HANDLE.lock().unwrap_or_else(|err| err.into_inner())[0] == 0 {
+                    return Ok(Value::Bool(false));
+                }
                 Ok(Value::Bool(notifications::run_on_app(move |app| open(app, target))))
             });
             format!("open_channel: hooked at {:#x}", found.show - image.base)

@@ -30,11 +30,24 @@ use crate::utils::image::{Callees, Image};
 use crate::utils::ops::{self, Op, Reg};
 
 static USER_AREA_TRAMP: AtomicUsize = AtomicUsize::new(0);
-static INSTALL_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+static HEADER_FALLBACK: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn needs_header_fallback() -> bool {
-    INSTALL_ATTEMPTED.load(Ordering::Acquire) && INLINE.get().is_none() && USER_AREA_TRAMP.load(Ordering::Acquire) == 0
+    HEADER_FALLBACK.load(Ordering::Acquire)
 }
+
+#[cfg(test)]
+pub(crate) fn with_header_fallback(run: impl FnOnce()) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HEADER_FALLBACK.store(self.0, Ordering::Release);
+        }
+    }
+    let _restore = Restore(HEADER_FALLBACK.swap(true, Ordering::AcqRel));
+    run();
+}
+
 static CONTROL_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static CHILD_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static SETTINGS_TRAMP: AtomicUsize = AtomicUsize::new(0);
@@ -52,7 +65,9 @@ static PANELS_CHILD_TRAMP: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "x86_64")]
 static PANELS_CHILD_CALLS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "x86_64")]
-static PANELS_CHILD_LEFT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static PANELS_CHILD_LEFT: Cell<usize> = const { Cell::new(0) };
+}
 
 const HOST: &[u8] = b"user-panels-host";
 const HOST_ARGUMENTS: usize = 3;
@@ -1984,7 +1999,9 @@ extern "C-unwind" fn panels_child_detour(out: *mut Div, host: *mut Div, child: u
     let original: extern "C-unwind" fn(*mut Div, *mut Div, usize) -> *mut Div =
         unsafe { core::mem::transmute(PANELS_CHILD_TRAMP.load(Ordering::Acquire)) };
     original(out, host, child);
-    if PANELS_CHILD_LEFT.try_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1)) == Ok(1) {
+    let left = PANELS_CHILD_LEFT.get();
+    PANELS_CHILD_LEFT.set(left.saturating_sub(1));
+    if left == 1 {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if !gpui::is_ready() {
                 return;
@@ -2020,8 +2037,21 @@ extern "C-unwind" fn render_detour(out: usize, a: usize, b: usize, c: usize, d: 
         let window = [out, a, b, c, d, e, f][RENDER_WINDOW.load(Ordering::Relaxed)];
         Gpui::capture_user_panels_view(window as *mut c_void);
     }
-    PANELS_CHILD_LEFT.store(PANELS_CHILD_CALLS.load(Ordering::Relaxed), Ordering::Release);
-    original(out, a, b, c, d, e, f)
+    with_panel_children(PANELS_CHILD_CALLS.load(Ordering::Relaxed), || {
+        original(out, a, b, c, d, e, f)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn with_panel_children<T>(calls: usize, render: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PANELS_CHILD_LEFT.set(self.0);
+        }
+    }
+    let _restore = Restore(PANELS_CHILD_LEFT.replace(calls));
+    render()
 }
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -2063,13 +2093,16 @@ core::arch::global_asm!(
 
 pub fn install(image: &Image) -> String {
     use crate::utils::hook::Hook;
-    INSTALL_ATTEMPTED.store(true, Ordering::Release);
+    HEADER_FALLBACK.store(true, Ordering::Release);
     let site = match locate(image) {
         Ok(site) => site,
         Err(err) => return format!("user_area: {err}"),
     };
     let inline_result = install_inline(image);
     let inline = inline_result.as_ref().ok().copied();
+    if inline.is_some() {
+        HEADER_FALLBACK.store(false, Ordering::Release);
+    }
     let inline_status = match inline_result {
         Ok(inline) => {
             let danger = match locate_colors(image, inline.control) {
@@ -2118,7 +2151,14 @@ pub fn install(image: &Image) -> String {
         let target = match hook_target(image, site) {
             Ok(target) => target,
             Err(HookRefusal::NoArm64Entry(err)) => return format!("user_area: {err}{inline_status}"),
-            Err(HookRefusal::Arguments(err)) => return format!("user_area: {err}{inline_status}"),
+            Err(HookRefusal::Arguments(err)) => {
+                let fallback = if needs_header_fallback() {
+                    ", buttons routed to header"
+                } else {
+                    ""
+                };
+                return format!("user_area: {err}{inline_status}{fallback}");
+            }
         };
         #[cfg(target_arch = "aarch64")]
         let detour = eq_user_area_entry as *const () as usize;
@@ -2134,6 +2174,7 @@ pub fn install(image: &Image) -> String {
             Err(err) => return format!("user_area: hook install failed at {target:#x}: {err}{inline_status}"),
         };
         std::mem::forget(hook);
+        HEADER_FALLBACK.store(false, Ordering::Release);
         let what = match site {
             Site::Controls(_) => "account panel controls",
             Site::LastChild(..) => "user panels host",
@@ -2148,29 +2189,24 @@ pub fn install(image: &Image) -> String {
         Site::Controls(_) => locate_panels(image).and_then(|(child, render, calls)| {
             crate::utils::arguments::forwards(image, child, HOST_ARGUMENTS)
                 .map_err(|refusal| refusal.describe("the UserPanels child"))?;
-            // SAFETY: `child` adds a child to the Div the UserPanels render builds (sret `Div`), and the
-            // detour forwards its three arguments.
-            let hook = unsafe { Hook::install(child, panels_child_detour as *const () as usize, &PANELS_CHILD_TRAMP) }
-                .map_err(|err| format!("UserPanels child hook failed at {child:#x}: {err}"))?;
-            std::mem::forget(hook);
-            PANELS_CHILD_CALLS.store(calls, Ordering::Relaxed);
-            Ok(render)
+            Ok((render, Some((child, calls))))
         }),
-        Site::LastChild(_, render) => Ok(render),
+        Site::LastChild(_, render) => Ok((render, None)),
     };
     #[cfg(target_arch = "x86_64")]
     let render = match render {
-        Ok(render) => match render_window(image, render) {
+        Ok((render, child)) => match render_window(image, render) {
             Ok(window) => {
                 RENDER_WINDOW.store(window, Ordering::Relaxed);
-                // SAFETY: `render` starts the user panels render, and the detour forwards every argument the
-                // check counted.
-                match unsafe { Hook::install(render, render_detour as *const () as usize, &RENDER_TRAMP) } {
-                    Ok(hook) => {
-                        std::mem::forget(hook);
-                        format!(", its render at {:#x}", render - image.base)
-                    }
-                    Err(err) => format!(", render hook failed at {render:#x}: {err}"),
+                let mut hooks = vec![(render, render_detour as *const () as usize, &RENDER_TRAMP)];
+                if let Some((child, calls)) = child {
+                    PANELS_CHILD_CALLS.store(calls, Ordering::Relaxed);
+                    hooks.push((child, panels_child_detour as *const () as usize, &PANELS_CHILD_TRAMP));
+                }
+                // SAFETY: both entries passed forwarding checks. Only the matching render owns the child count.
+                match unsafe { Hook::install_all(&hooks) } {
+                    Ok(()) => format!(", its render at {:#x}", render - image.base),
+                    Err((index, err)) => format!(", panel hook failed at {:#x}: {err}", hooks[index].0 - image.base),
                 }
             }
             Err(refusal) => format!(", {}", refusal.describe("the user panels render")),
@@ -2184,6 +2220,18 @@ pub fn install(image: &Image) -> String {
 mod tests {
     use super::*;
     use crate::utils::pins::{Address, Count, Index, Offset, Pins};
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn nested_and_interrupted_renders_do_not_leave_pending_panel_children() {
+        with_panel_children(2, || {
+            with_panel_children(1, || assert_eq!(PANELS_CHILD_LEFT.get(), 1));
+            assert_eq!(PANELS_CHILD_LEFT.get(), 2);
+        });
+        assert_eq!(PANELS_CHILD_LEFT.get(), 0);
+        assert!(std::panic::catch_unwind(|| with_panel_children(1, || panic!("render"))).is_err());
+        assert_eq!(PANELS_CHILD_LEFT.get(), 0);
+    }
 
     #[test]
     fn a_shared_account_row_falls_back_instead_of_hooking_div_child() {
@@ -2322,9 +2370,21 @@ mod tests {
                             Ok(()),
                             "{variable}"
                         );
-                        render_window(&image, render).unwrap_or_else(|refusal| {
-                            panic!("{variable}: {}", refusal.describe("the user panels render"))
-                        });
+                        match render_window(&image, render) {
+                            Ok(window) => assert!(window < RENDER_ARGUMENTS),
+                            Err(crate::utils::arguments::Refusal::Fewer { found: 4, .. })
+                                if variable == "EQUICORD_TEST_PE" && pair_count == 0 =>
+                            {
+                                assert!(shared_account_child(&image, inline.child));
+                                assert!(matches!(
+                                    hook_target(&image, Site::Controls(target)),
+                                    Err(HookRefusal::Arguments(_))
+                                ));
+                                crate::plugin_api::header_bar::title_bar::entry(&image)
+                                    .expect("the refused account hooks require a verified title bar");
+                            }
+                            Err(refusal) => panic!("{variable}: {}", refusal.describe("the user panels render")),
+                        }
                     }
                     (target, pair_count)
                 }

@@ -8,6 +8,32 @@ use std::path::{Component, Path, PathBuf};
 pub const PACKAGING: &str = "discord-packaging.json";
 const PACKAGING_MAX_BYTES: u64 = 1 << 20;
 
+pub fn selected_build(root: &Path, record: &Path) -> Result<PathBuf, String> {
+    const LIMIT: u64 = 4096;
+    let mut text = String::new();
+    std::fs::File::open(record)
+        .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut text))
+        .map_err(|err| format!("could not read {}: {err}", record.display()))?;
+    if text.len() as u64 > LIMIT {
+        return Err(format!("{} is larger than {LIMIT} bytes", record.display()));
+    }
+    let mut versions = text.lines().filter_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "next").then(|| value.trim().trim_matches('"'))
+    });
+    let next = versions
+        .next()
+        .ok_or_else(|| format!("{} names no next version", record.display()))?;
+    if versions.next().is_some()
+        || !next
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!("{} names an unexpected version {next:?}", record.display()));
+    }
+    Ok(root.join(format!("phoenix-{next}")))
+}
+
 #[derive(Debug)]
 pub enum PackagingError {
     Missing(PathBuf),

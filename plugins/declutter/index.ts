@@ -182,15 +182,15 @@ function declutterUser(user: any): boolean {
     if (!user || typeof user !== "object") return false;
     let changed = false;
 
-    if (settings.store.removeAvatarDecoration && !decorActive && user.avatar_decoration_data) {
+    if (user.avatar_decoration_data && !decorActive && settings.store.removeAvatarDecoration) {
         user.avatar_decoration_data = null;
         changed = true;
     }
-    if (settings.store.removeNameplate && user.collectibles?.nameplate) {
+    if (user.collectibles?.nameplate && settings.store.removeNameplate) {
         user.collectibles = { ...user.collectibles, nameplate: null };
         changed = true;
     }
-    if (settings.store.removeProfileFrame) {
+    if ((user.profile_frame || user.collectibles?.profile_frame) && settings.store.removeProfileFrame) {
         if (user.profile_frame) {
             user.profile_frame = null;
             changed = true;
@@ -200,7 +200,7 @@ function declutterUser(user: any): boolean {
             changed = true;
         }
     }
-    if (settings.store.removeClanTag) {
+    if ((user.clan || user.primary_guild) && settings.store.removeClanTag) {
         if (user.clan) {
             user.clan = null;
             changed = true;
@@ -210,11 +210,11 @@ function declutterUser(user: any): boolean {
             changed = true;
         }
     }
-    if (settings.store.removeDisplayNameStyles && user.display_name_styles) {
+    if (user.display_name_styles && settings.store.removeDisplayNameStyles) {
         user.display_name_styles = null;
         changed = true;
     }
-    if (settings.store.removeProfileEffect) {
+    if ((user.profile_effect || user.collectibles?.profile_effect) && settings.store.removeProfileEffect) {
         if (user.profile_effect) {
             user.profile_effect = null;
             changed = true;
@@ -231,19 +231,19 @@ function declutterMember(member: any): boolean {
     if (!member || typeof member !== "object") return false;
     let changed = false;
     if (member.user && declutterUser(member.user)) changed = true;
-    if (settings.store.removeAvatarDecoration && !decorActive && member.avatar_decoration_data) {
+    if (member.avatar_decoration_data && !decorActive && settings.store.removeAvatarDecoration) {
         member.avatar_decoration_data = null;
         changed = true;
     }
-    if (settings.store.removeNameplate && member.collectibles?.nameplate) {
+    if (member.collectibles?.nameplate && settings.store.removeNameplate) {
         member.collectibles = { ...member.collectibles, nameplate: null };
         changed = true;
     }
-    if (settings.store.removeProfileFrame && member.collectibles?.profile_frame) {
+    if (member.collectibles?.profile_frame && settings.store.removeProfileFrame) {
         member.collectibles = { ...member.collectibles, profile_frame: null };
         changed = true;
     }
-    if (settings.store.removeDisplayNameStyles && member.display_name_styles) {
+    if (member.display_name_styles && settings.store.removeDisplayNameStyles) {
         member.display_name_styles = null;
         changed = true;
     }
@@ -253,7 +253,7 @@ function declutterMember(member: any): boolean {
 function declutterGuild(guild: any): boolean {
     if (!guild || typeof guild !== "object") return false;
     let changed = false;
-    if (settings.store.removeServerBoostInfo && guild.premium_progress_bar_enabled) {
+    if (guild.premium_progress_bar_enabled && settings.store.removeServerBoostInfo) {
         guild.premium_progress_bar_enabled = false;
         changed = true;
     }

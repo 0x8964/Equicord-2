@@ -365,8 +365,10 @@ extern "C-unwind" fn collect(registry: *mut c_void, capture: *const u8) {
     let _restore = Restore(scope);
     original(registry, capture);
     if !scope.is_null() {
-        // SAFETY: this call is nested inside during_row on the UI thread.
-        unsafe { place_widgets(&mut *scope, capture) };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: this call is nested inside during_row on the UI thread.
+            unsafe { place_widgets(&mut *scope, capture) };
+        }));
     }
 }
 
@@ -374,7 +376,7 @@ unsafe fn place_widgets(scope: &mut RowScope, capture: *const u8) {
     if scope.controls.is_some() || capture.is_null() || !gpui::is_ready() {
         return;
     }
-    let targets = TARGETS.get().unwrap();
+    let Some(targets) = TARGETS.get() else { return };
     let Some(message_arc) = row_message_arc(scope.row) else {
         return;
     };
@@ -405,15 +407,6 @@ unsafe fn place_widgets(scope: &mut RowScope, capture: *const u8) {
     {
         return;
     }
-    let msg_id = message.to_string();
-    let channel_id = channel.to_string();
-    let row = RowIds {
-        message,
-        channel,
-        author: crate::api::state::message_author(&channel_id, &msg_id)
-            .and_then(|id| id.parse().ok())
-            .unwrap_or_default(),
-    };
     let [registered] = extensions::visible_matching([RowKind::Accessory.slot()], message_accessories::is_factory);
     let resolved = message_accessories::resolve(channel, message, registered, || {
         overrides
@@ -423,8 +416,16 @@ unsafe fn place_widgets(scope: &mut RowScope, capture: *const u8) {
     });
     let total = resolved.iter().filter(|child| child.entry.is_some()).count();
     if total == 0 {
+        scope.controls = Some(Rc::new(Cell::new(0)));
         return;
     }
+    let row = RowIds {
+        message,
+        channel,
+        author: crate::api::state::message_author(&channel.to_string(), &message.to_string())
+            .and_then(|id| id.parse().ok())
+            .unwrap_or_default(),
+    };
 
     // SAFETY: the verified collector passes the visible native Vec<Rc<Box>>
     // by mutable reference at this offset and has finished filling it.

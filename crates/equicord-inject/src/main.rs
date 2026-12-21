@@ -184,6 +184,7 @@ use load_config::{DependentFlags, FileOffset, SavedFlags};
 #[derive(Debug)]
 enum SetupError {
     NoLocalAppData,
+    Selection(String),
     NoInstallerPath(std::io::Error),
     NotInstalled(std::path::PathBuf),
     DiscordMissing(std::path::PathBuf),
@@ -200,6 +201,7 @@ impl std::fmt::Display for SetupError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             SetupError::NoLocalAppData => write!(f, "LOCALAPPDATA is not set"),
+            SetupError::Selection(reason) => f.write_str(reason),
             SetupError::NoInstallerPath(err) => write!(f, "could not find the installer's own path: {err}"),
             SetupError::DiscordMissing(path) => write!(f, "Discord Phoenix not found at {}", path.display()),
             SetupError::LoaderMissing(path) => write!(f, "{} not found next to the installer", path.display()),
@@ -277,33 +279,78 @@ impl std::fmt::Display for Uninstalled {
 #[cfg(windows)]
 fn app_dir() -> Result<std::path::PathBuf, SetupError> {
     let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(SetupError::NoLocalAppData)?);
+    selected_app(&local)
+}
+
+#[cfg(windows)]
+fn selected_app(local: &std::path::Path) -> Result<std::path::PathBuf, SetupError> {
     let standalone = local.join("DiscordPhoenix").join("app");
     if standalone.is_dir() {
         return Ok(standalone);
     }
-    let launcher = ["Discord", "DiscordPTB", "DiscordCanary", "DiscordDevelopment"]
-        .iter()
-        .find_map(|name| {
-            std::fs::read_dir(local.join(name))
-                .ok()?
-                .flatten()
-                .filter_map(|entry| {
-                    let name = entry.file_name().into_string().ok()?;
-                    let version = name
-                        .strip_prefix("phoenix-")?
-                        .split('.')
-                        .map(str::parse::<u32>)
-                        .collect::<Result<Vec<_>, _>>()
-                        .ok()?;
-                    let dir = entry.path();
-                    packaging::runtime_executable(&dir)
-                        .is_ok_and(|exe| exe.is_file())
-                        .then_some((version, dir))
-                })
-                .max_by(|a, b| a.0.cmp(&b.0))
-                .map(|(_, dir)| dir)
-        });
-    Ok(launcher.unwrap_or(standalone))
+    for name in ["Discord", "DiscordPTB", "DiscordCanary", "DiscordDevelopment"] {
+        let root = local.join(name);
+        let record = root.join("install-state/phoenix.toml");
+        if record
+            .try_exists()
+            .map_err(|err| SetupError::Selection(format!("{}: {err}", record.display())))?
+        {
+            let dir = packaging::selected_build(&root, &record).map_err(SetupError::Selection)?;
+            phoenix_exe(&dir)?;
+            return Ok(dir);
+        }
+        let Ok(entries) = std::fs::read_dir(root) else { continue };
+        if let Some((_, dir)) = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let version = name
+                    .strip_prefix("phoenix-")?
+                    .split('.')
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()?;
+                let dir = entry.path();
+                packaging::runtime_executable(&dir)
+                    .is_ok_and(|exe| exe.is_file())
+                    .then_some((version, dir))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0))
+        {
+            return Ok(dir);
+        }
+    }
+    Ok(standalone)
+}
+
+#[cfg(windows)]
+fn check_installed_loader(app: &std::path::Path, loader: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Read;
+    let path = app.join("version.dll");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let mut installed = std::fs::File::open(&path)?;
+    let mut requested = std::fs::File::open(loader)?;
+    let mut left = [0; 16384];
+    let mut right = [0; 16384];
+    if installed.metadata()?.len() == requested.metadata()?.len() {
+        loop {
+            let count = installed.read(&mut left)?;
+            if count == 0 {
+                return Ok(());
+            }
+            requested.read_exact(&mut right[..count])?;
+            if left[..count] != right[..count] {
+                break;
+            }
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "{} differs from {}. The installed copy can load first. Phoenix was not started.",
+        path.display(),
+        loader.display()
+    )))
 }
 
 #[cfg(windows)]
@@ -517,6 +564,7 @@ fn launch_and_inject() {
 
     let app = app_dir().unwrap_or_else(|err| fail(err));
     let exe = phoenix_exe(&app).unwrap_or_else(|err| fail(err));
+    check_installed_loader(&app, &dll).unwrap_or_else(|err| fail(err));
     if open_for_patching(&exe).is_ok()
         && let Err(err) = branding::install(&app, &exe)
     {
@@ -651,6 +699,42 @@ mod tests {
             .share_mode(FILE_SHARE_READ)
             .open(path)
             .unwrap()
+    }
+
+    #[test]
+    fn launcher_selection_beats_a_newer_staged_directory_and_fails_closed() {
+        let (root, _) = app_with("selection", &shipped());
+        let discord = root.join("Discord");
+        std::fs::create_dir_all(discord.join("install-state")).unwrap();
+        let record = discord.join("install-state/phoenix.toml");
+        for version in ["2.0.1", "2.0.2"] {
+            let dir = discord.join(format!("phoenix-{version}"));
+            std::fs::create_dir(&dir).unwrap();
+            for name in [packaging::PACKAGING, "Discord.exe"] {
+                std::fs::copy(root.join(name), dir.join(name)).unwrap();
+            }
+        }
+        assert_eq!(selected_app(&root).unwrap(), discord.join("phoenix-2.0.2"));
+        std::fs::write(&record, "next = \"2.0.1\"").unwrap();
+        assert_eq!(selected_app(&root).unwrap(), discord.join("phoenix-2.0.1"));
+        for version in ["2.0.3", "..", "2..1", "../app-1"] {
+            std::fs::write(&record, format!("next = \"{version}\"")).unwrap();
+            assert!(selected_app(&root).is_err());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn launch_refuses_a_different_installed_copy_even_when_sizes_match() {
+        let (app, loader) = app_with("launch-copy", &shipped());
+        check_installed_loader(&app, &loader).unwrap();
+        let installed = app.join("version.dll");
+        std::fs::copy(&loader, &installed).unwrap();
+        check_installed_loader(&app, &loader).unwrap();
+        std::fs::write(&installed, b"loader byteX").unwrap();
+        assert!(check_installed_loader(&app, &loader).is_err());
+        assert_eq!(std::fs::read(&installed).unwrap(), b"loader byteX");
+        std::fs::remove_dir_all(&app).unwrap();
     }
 
     #[test]

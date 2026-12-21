@@ -42,6 +42,7 @@ const patchChannelContextMenu: NavContextMenuPatchCallback = (children, { channe
 };
 
 function computeClean(name: string, type: number): string {
+    if (!/[^ -~]|\||--|^-|-$/.test(name)) return name;
     const separator = type === 2 || type === 4 ? " " : "-";
     const cleaned = name
         .normalize("NFKC")

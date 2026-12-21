@@ -1480,8 +1480,10 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
 
     let [decorations, mut nickname_icons, registered_accessories, popovers] =
         crate::plugin_api::extensions::visible_matching(ROW_SLOTS, |e| {
-            super::message_accessories::is_factory(e)
-                || entry_matches_row(e, &row_msg_str, &row_ch_str, &row_author_str)
+            if super::message_accessories::is_factory(e) {
+                return native_accessory_controls.is_none() || e.slot != RowKind::Accessory.slot();
+            }
+            entry_matches_row(e, &row_msg_str, &row_ch_str, &row_author_str)
         });
     nickname_icons.retain(|e| !decorations.iter().any(|d| d.owner == e.owner && d.id == e.id));
     let decorations = if HEADER_DECORATIONS.load(Ordering::Acquire) {
@@ -1489,10 +1491,6 @@ fn eq_message_row_post(out: *mut [u64; 4], row_self: *const u8, native_accessory
     } else {
         super::message_accessories::resolve_nodes(RowKind::Decoration.slot(), row_ch_id, row_msg_id, decorations)
     };
-    let mut registered_accessories = registered_accessories;
-    if native_accessory_controls.is_some() {
-        registered_accessories.retain(|entry| !super::message_accessories::is_factory(entry));
-    }
     let mut accessory_children = Vec::new();
     for child in super::message_accessories::resolve(row_ch_id, row_msg_id, registered_accessories, || {
         msg_override
@@ -2123,7 +2121,7 @@ fn render_argument_count(image: &Image, target: usize) -> Result<usize, crate::u
     use crate::utils::arguments::{Refusal, forwards};
     match forwards(image, target, ARGUMENTS) {
         Ok(()) => Ok(ARGUMENTS),
-        Err(Refusal::Fewer { .. }) => Ok(9),
+        Err(Refusal::Fewer { found: 9, .. }) => Ok(9),
         Err(err) => Err(err),
     }
 }

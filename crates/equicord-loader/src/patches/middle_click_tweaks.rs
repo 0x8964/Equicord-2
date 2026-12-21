@@ -399,6 +399,15 @@ extern "Rust" fn dispatch_event_detour(window: *mut c_void, event: *const u8, cx
             if !gateway::has_local_listener(name) {
                 return false;
             }
+            static KEY_WINDOW: AtomicUsize = AtomicUsize::new(0);
+            let current = if crate::plugin_api::notifications::card::focused() { window as usize } else { 0 };
+            let previous = KEY_WINDOW.swap(current, Ordering::Relaxed);
+            if previous != 0 && current != previous {
+                gateway::emit("equicord:keyboard-reset", "{}");
+            }
+            if current == 0 {
+                return false;
+            }
             let held = |at: usize| {
                 let flags = event.add(at).cast::<[u8; 4]>().read_unaligned();
                 serde_json::json!({ "ctrl": flags[0] != 0, "alt": flags[1] != 0, "shift": flags[2] != 0, "meta": flags[3] != 0 })

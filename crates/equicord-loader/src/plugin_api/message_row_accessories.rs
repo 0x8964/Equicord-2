@@ -96,7 +96,15 @@ fn render_callback_layout(image: &Image, row: usize) -> Result<CallbackLayout, S
         .function_bounds(row)
         .ok_or("message row render has no function bounds")?;
     let code = instructions(image, start, end - start).ok_or("message row render is unreadable")?;
-    let sticker_renderers = functions_for_literal(image, b"ERROR_LOADING_STICKER");
+    let mut sticker_renderers = functions_for_literal(image, b"ERROR_LOADING_STICKER");
+    let labels = functions_for_literal(image, b"STICKER_A11Y_LABEL");
+    let wrappers: Vec<_> = sticker_renderers
+        .iter()
+        .filter(|target| labels.contains(target))
+        .flat_map(|&target| image.callers(target))
+        .filter_map(|site| image.function_start(site))
+        .collect();
+    sticker_renderers.extend(wrappers);
     let (sticker_index, _) = choose(
         code.iter()
             .enumerate()

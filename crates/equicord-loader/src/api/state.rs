@@ -1044,6 +1044,7 @@ pub fn ingest(event: &str, data_json: &str) {
         HYDRATED_GUILDS.lock().unwrap_or_else(|e| e.into_inner()).take();
         current.replace(next)
     });
+    crate::plugin_api::message_accessories::clear_rows();
     drop(previous);
 }
 

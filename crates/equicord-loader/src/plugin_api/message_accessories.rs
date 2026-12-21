@@ -35,8 +35,13 @@ struct RenderCache {
 static CACHE: Mutex<Option<RenderCache>> = Mutex::new(None);
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) fn clear_rows() {
+    let rows = CACHE.lock().unwrap_or_else(|error| error.into_inner()).take();
+    drop(rows);
+}
+
 pub(crate) fn registry_changed() {
-    *CACHE.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    clear_rows();
     super::message_decorations::request_redraw();
 }
 

@@ -1096,19 +1096,30 @@ pub fn active_palette() -> ThemePalette {
 
 pub fn active_palette_for_mode(is_light: bool) -> ThemePalette {
     let css = active_css(is_light);
+    palette_from_css(&css, is_light)
+}
+
+fn palette_from_css(css: &str, is_light: bool) -> ThemePalette {
     if css.is_empty() {
         return ThemePalette::default();
     }
-    let vars = parse_css_variables_for_mode(&css, is_light);
-    let mut palette = palette_from_vars(vars.clone());
-    if palette.font_ui.is_none()
-        && let Some(declared) = declared_ui_font_for_mode(&css, is_light)
-    {
+    let vars = parse_css_variables_for_mode(css, is_light);
+    let faces = parse_font_faces(css, &vars);
+    let declared = declared_ui_font_for_mode(css, is_light).and_then(|declared| {
         let resolved = resolve_css_vars(&vars, &declared, 8);
-        palette.font_ui_stack = custom_family_stack(&resolved);
+        let value = resolved.trim();
+        (!value.is_empty()
+            && !value.eq_ignore_ascii_case("inherit")
+            && !value.eq_ignore_ascii_case("unset")
+            && !value.contains("var("))
+        .then(|| custom_family_stack(value))
+    });
+    let mut palette = palette_from_vars(vars);
+    if let Some(stack) = declared {
+        palette.font_ui_stack = stack;
         palette.font_ui = palette.font_ui_stack.first().cloned();
     }
-    palette.font_faces = parse_font_faces(&css, &vars);
+    palette.font_faces = faces;
     palette
 }
 
@@ -1235,14 +1246,11 @@ fn palette_from_vars(vars: BTreeMap<String, String>) -> ThemePalette {
         let value = resolve_css_vars(&vars, raw, 8);
         custom_family_stack(&value)
     };
-    let font_ui_stack = [
-        font_stack("--font-primary"),
-        font_stack("--font-display"),
-        font_stack("--font-headline"),
-    ]
-    .into_iter()
-    .find(|stack| !stack.is_empty())
-    .unwrap_or_default();
+    let font_ui_stack = ["--font-primary", "--font-display", "--font-headline"]
+        .into_iter()
+        .map(font_stack)
+        .find(|stack| !stack.is_empty())
+        .unwrap_or_default();
     let font_code_stack = font_stack("--font-code");
     // There is no Discord variable for this, these are the names popular themes use.
     let switched_off = vars
@@ -2016,6 +2024,22 @@ mod tests {
         assert_eq!(parse_css_variables_for_mode(css, true)["--font-primary"], "Light");
         assert_eq!(declared_ui_font_for_mode(css, true).as_deref(), Some("Light"));
         assert_eq!(declared_ui_font_for_mode(css, false).as_deref(), Some("Dark"));
+    }
+
+    #[test]
+    fn a_page_declaration_can_override_inherit_or_reset_a_theme_font() {
+        let read = |value: &str| {
+            palette_from_css(
+                &format!(":root {{ --font-primary: Inter; --face: 'Tilt Neon'; }} body {{ font-family: {value}; }}"),
+                false,
+            )
+            .font_ui_stack
+        };
+        assert_eq!(read("var(--face), sans-serif !important"), ["Tilt Neon", "sans-serif"]);
+        assert_eq!(read("inherit"), ["Inter"]);
+        assert_eq!(read("unset"), ["Inter"]);
+        assert!(read("initial").is_empty());
+        assert!(read("gg sans, sans-serif").is_empty());
     }
 
     #[test]

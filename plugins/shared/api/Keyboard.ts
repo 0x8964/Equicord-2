@@ -58,7 +58,8 @@ let stopListening: (() => void)[] = [];
 
 function dispatch(type: KeyboardEvent["type"], data: Equicord.KeyEvent, passive: boolean | null): boolean {
     // Windows reports AltGr as Ctrl+Alt. Leave printable input to the focused control.
-    if (passive === false && data.ctrl && data.alt && data.keyChar && !/[\u0000-\u001f\u007f]/.test(data.keyChar)) return false;
+    if (passive === false && (data.key === "dead" || data.key === "process"
+        || (data.ctrl && data.alt && data.keyChar && !/[\u0000-\u001f\u007f]/.test(data.keyChar)))) return false;
     const [namedKey, namedCode] = Object.hasOwn(named, data.key) ? named[data.key] : [];
     const fn = /^f\d+$/.test(data.key) ? data.key.toUpperCase() : undefined;
     // Phoenix's key up carries no keyChar, so it reuses what the key went down as.
@@ -66,7 +67,7 @@ function dispatch(type: KeyboardEvent["type"], data: Equicord.KeyEvent, passive:
         data.key.length > 1 ? namedKey ?? fn ?? data.key : data.keyChar && !/[\u0000-\u001f\u007f]/.test(data.keyChar) ? data.keyChar : data.key,
         namedCode ?? fn ?? (/^[a-z]$/.test(data.key) ? `Key${data.key.toUpperCase()}` : /^\d$/.test(data.key) ? `Digit${data.key}` : ""),
     ];
-    // Interceptors run ahead of queued modifier changes. Only the ordered notifications own this state.
+    // Interception is followed by a notification, which owns the pressed state.
     if (passive !== false) {
         held = { ctrl: data.ctrl, alt: data.alt, shift: data.shift, meta: data.meta };
         if (type === "keyup") pressed.delete(data.key);
@@ -91,16 +92,23 @@ function dispatch(type: KeyboardEvent["type"], data: Equicord.KeyEvent, passive:
     };
     for (const [listener, isPassive] of [...listeners[type]]) {
         if (passive === null || isPassive === passive) listener(event);
+        if (passive === false && prevented) break;
     }
     return prevented;
 }
 
 // Phoenix reports a modifier going down or up as a change of the held modifiers, not as a key.
 function modifiersChanged(next: Equicord.Modifiers): void {
+    const previous = held;
     for (const [flag, key] of modifierKeys) {
-        if (next[flag] === held[flag]) continue;
-        dispatch(next[flag] ? "keydown" : "keyup", { ...held, [flag]: next[flag], key, keyChar: null }, null);
+        if (next[flag] === previous[flag]) continue;
+        dispatch(next[flag] ? "keydown" : "keyup", { ...next, key, keyChar: null }, null);
     }
+}
+
+function resetKeys(): void {
+    held = { ctrl: false, alt: false, shift: false, meta: false };
+    pressed.clear();
 }
 
 function sync(): void {
@@ -117,12 +125,12 @@ function sync(): void {
             addGatewayListener("equicord:keydown", (data: Equicord.KeyEvent) => void dispatch("keydown", data, true)),
             addGatewayListener("equicord:keyup", (data: Equicord.KeyEvent) => void dispatch("keyup", data, null)),
             addGatewayListener("equicord:modifiers", modifiersChanged),
+            addGatewayListener("equicord:keyboard-reset", resetKeys),
         ];
     } else if (!listening) {
         for (const stop of stopListening) stop();
         stopListening = [];
-        held = { ctrl: false, alt: false, shift: false, meta: false };
-        pressed.clear();
+        resetKeys();
     }
 }
 
