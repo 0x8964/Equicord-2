@@ -579,7 +579,9 @@ unsafe extern "C-unwind" fn resolve_style(
     if let Some(offset) = SURFACE_STYLE.get().and_then(|sites| sites.style.font_family) {
         crate::patches::font_loader::apply_computed_font(out, offset);
     }
-    crate::patches::font_loader::flush_pending_fonts();
+    if !surface_focus::available() {
+        let _ = std::panic::catch_unwind(crate::patches::font_loader::flush_pending_fonts);
+    }
     let surfaces_active = crate::plugin_api::surface_classes::active();
     if !surfaces_active {
         return result;

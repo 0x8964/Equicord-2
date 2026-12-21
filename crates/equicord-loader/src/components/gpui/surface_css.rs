@@ -17,6 +17,7 @@ static STYLESHEET: RwLock<Stylesheet> = RwLock::new(Stylesheet {
     rules: Vec::new(),
     variables: Vec::new(),
     root: BTreeMap::new(),
+    root_text: BTreeMap::new(),
     styles_ids: false,
 });
 static NEEDS_ANCESTRY: AtomicBool = AtomicBool::new(false);
@@ -317,7 +318,7 @@ enum Relation {
 struct Selector {
     target: Compound,
     ancestors: Vec<(Compound, Relation)>,
-    specificity: (usize, usize),
+    specificity: (usize, usize, usize),
     has_data: bool,
 }
 
@@ -423,11 +424,13 @@ struct Stylesheet {
     rules: Vec<Rule>,
     variables: Vec<Rule>,
     root: Variables,
+    root_text: BTreeMap<String, style::Value>,
     styles_ids: bool,
 }
 
 enum RuleSelector {
     Root,
+    Universal(usize),
     Surface(Selector),
 }
 
@@ -479,7 +482,7 @@ fn selector<'i>(input: &mut Parser<'i, '_>) -> Result<Selector, ParseError<'i, (
     Ok(Selector {
         target: node,
         ancestors,
-        specificity,
+        specificity: (specificity.0, specificity.1, 0),
         has_data,
     })
 }
@@ -584,6 +587,13 @@ impl<'i> QualifiedRuleParser<'i> for Css {
             {
                 return Ok(RuleSelector::Root);
             }
+            if let Ok(weight) = input.try_parse(|input| {
+                let start = input.position();
+                while input.next().is_ok() {}
+                crate::api::styles::universal_font_selector(input.slice_from(start)).ok_or(())
+            }) {
+                return Ok(RuleSelector::Universal(weight));
+            }
             selector(input).map(RuleSelector::Surface)
         }))
     }
@@ -681,10 +691,38 @@ fn compile(css: &str) -> Stylesheet {
     let mut body = Css;
     let mut sheet = Stylesheet::default();
     let mut root_important = Variables::new();
+    let mut root_text = Vec::new();
+    let mut scoped_families = false;
+    let typography = |d: &Declaration| {
+        matches!(
+            d.property.as_str(),
+            "font-family" | "font-size" | "font-weight" | "font-style" | "line-height"
+        )
+    };
     for (selectors, declarations) in StyleSheetParser::new(&mut tokens, &mut body).filter_map(Result::ok) {
         for selector in selectors {
             match selector {
+                RuleSelector::Universal(weight) => {
+                    let properties: Vec<_> = declarations.iter().filter(|d| typography(d)).cloned().collect();
+                    if !properties.is_empty() {
+                        sheet.rules.push(Rule::new(
+                            Selector {
+                                target: Compound::default(),
+                                ancestors: Vec::new(),
+                                specificity: (0, 0, weight),
+                                has_data: false,
+                            },
+                            properties,
+                        ));
+                    }
+                }
                 RuleSelector::Root => {
+                    root_text.extend(
+                        declarations
+                            .iter()
+                            .filter(|d| typography(d) && d.property != "font-family")
+                            .cloned(),
+                    );
                     for declaration in &declarations {
                         let DeclarationValue::Custom(value) = &declaration.value else {
                             continue;
@@ -698,6 +736,7 @@ fn compile(css: &str) -> Stylesheet {
                     }
                 }
                 RuleSelector::Surface(selector) => {
+                    scoped_families |= declarations.iter().any(|d| d.property == "font-family");
                     let (variables, properties): (Vec<_>, Vec<_>) = declarations
                         .iter()
                         .cloned()
@@ -715,9 +754,43 @@ fn compile(css: &str) -> Stylesheet {
     sheet.root.extend(root_important);
     let root = std::mem::take(&mut sheet.root);
     inherit_variables(&mut sheet.root, root);
+    root_text.sort_by_key(|d| d.important);
+    for declaration in root_text {
+        let name = declaration.property;
+        let DeclarationValue::Property(value) = declaration.value else {
+            continue;
+        };
+        let value = match value {
+            PropertyValue::Deferred(text) => {
+                PropertyValue::resolve(&name, resolve_css_vars(&sheet.root, &text, 16).trim())
+            }
+            value => Some(value),
+        };
+        match value {
+            Some(PropertyValue::Native(style::Value::Inherited)) => {
+                sheet.root_text.remove(&name);
+            }
+            Some(PropertyValue::Native(value)) => {
+                sheet.root_text.insert(name, value);
+            }
+            _ => {}
+        }
+    }
+    // A standalone global family is already applied to the computed style and
+    // both font entry points. Avoid enabling Div ancestry for every text run.
+    if !scoped_families
+        && sheet.variables.is_empty()
+        && sheet.root_text.is_empty()
+        && sheet
+            .rules
+            .iter()
+            .all(|rule| rule.declarations.iter().all(|d| d.property == "font-family"))
+    {
+        sheet.rules.clear();
+    }
     sheet.rules.sort_by_key(|rule| rule.selector.specificity);
     sheet.variables.sort_by_key(|rule| rule.selector.specificity);
-    sheet.styles_ids = sheet.rules.iter().any(|rule| !rule.selector.has_data);
+    sheet.styles_ids = !sheet.root_text.is_empty() || sheet.rules.iter().any(|rule| !rule.selector.has_data);
     sheet
 }
 
@@ -869,7 +942,8 @@ pub(crate) fn refresh(revision: u64) {
         needs_hover && all_rules().all(|rule| rule.selector.pseudo_requires_attributes(hover));
     let focus_requires_attributes =
         needs_focus && all_rules().all(|rule| rule.selector.pseudo_requires_attributes(focus));
-    let has_inherited = declarations().any(|declaration| style::is_inherited_property(&declaration.property));
+    let has_inherited = !sheet.root_text.is_empty()
+        || declarations().any(|declaration| style::is_inherited_property(&declaration.property));
     let needs_ancestry = scoped_variables
         || hover_requires_attributes
         || focus_requires_attributes
@@ -958,15 +1032,18 @@ fn apply_cascade(
     inline: &[&SurfaceStyle],
     mut apply: impl FnMut(&str, style::Value),
 ) -> BTreeMap<String, style::Value> {
-    let parent_inherited = target.ancestors.last().map(|ancestor| &ancestor.inherited);
-    let mut resolved_inherited = parent_inherited.cloned().unwrap_or_default();
+    let parent_inherited = target
+        .ancestors
+        .last()
+        .map_or(&sheet.root_text, |ancestor| &ancestor.inherited);
+    let mut resolved_inherited = parent_inherited.clone();
     let mut emit = |name: &str, value: style::Value| {
         if !style::is_inherited_property(name) {
             apply(name, value);
             return;
         }
         if value == style::Value::Inherited {
-            if let Some(inherited) = parent_inherited.and_then(|map| map.get(name)) {
+            if let Some(inherited) = parent_inherited.get(name) {
                 resolved_inherited.insert(name.to_owned(), inherited.clone());
             } else {
                 resolved_inherited.remove(name);
@@ -2089,6 +2166,97 @@ fn ancestor_font_inheritance_and_keyword_semantics() {
 
     let (account_applied, _) = eval("account-row", &[]);
     assert_eq!(account_applied.get("font-size"), Some(&style::Value::Scalar(0, 13.0)));
+}
+
+#[test]
+fn global_typography_reaches_native_text_fields_on_the_host_layout() {
+    use super::{locate, surface_resolver, surface_style_layout::ComputedFields};
+    let Some((_memory, image)) = crate::utils::image::testing::load("EQUICORD_TEST_PE") else {
+        return;
+    };
+    let basics = locate::basics(&image).unwrap();
+    let resolver = surface_resolver::locate(&image, &basics).unwrap();
+    let layout = locate::Layout::resolve(&image).unwrap();
+    let fields = ComputedFields::locate(&image, resolver.refine, &layout).unwrap();
+    let family = fields.font_family.unwrap();
+    let sheet = compile(
+        r#"
+        @import url('https://fonts.googleapis.com/css2?family=Tilt+Neon&display=swap');
+        :root {
+            --font-primary: 'Tilt Neon', system-ui, sans-serif;
+            --font-display: 'Tilt Neon', system-ui, sans-serif;
+            --font-headline: 'Tilt Neon', system-ui, sans-serif;
+            --row-size: 15px;
+            font-size: var(--row-size);
+            line-height: 1.4;
+        }
+        *:not(code):not(code *):not(pre):not(pre *):not(kbd):not(samp) {
+            font-family: 'Tilt Neon', system-ui, sans-serif !important;
+        }
+        #ch-name { font-family: Other; font-weight: 500; }
+        #ch-name[data-unread] { font-weight: 700; }
+        #cat-heading { font-style: italic; }
+        #channel-header { font-size: initial; }
+    "#,
+    );
+    for (id, face, unread, weight) in [
+        ("ch-name", "gg sans", false, 500.0),
+        ("ch-name", "gg sans", true, 700.0),
+        ("cat-heading", "ABC Ginto Nord", false, 0.0),
+        ("cat-name", "gg sans", false, 0.0),
+        ("channel-row", "gg sans", false, 0.0),
+        ("guild-header-row", "ABC Ginto Nord", false, 0.0),
+        ("channel-header-title", "ABC Ginto Discord Nord", false, 0.0),
+        ("voice-panel", ".SystemUIFont", false, 0.0),
+        ("user-panels", "gg sans", false, 0.0),
+        ("member-list", "gg sans", false, 0.0),
+        ("message-content", "gg sans", false, 0.0),
+        ("search-result", "gg sans", false, 0.0),
+        ("channel-header", "ABC Ginto Discord Nord", false, 0.0),
+        ("account-row", ".SystemUIFont", false, 0.0),
+        ("", "gg sans", false, 0.0),
+    ] {
+        if !id.is_empty() {
+            assert!(
+                image
+                    .find(id.as_bytes())
+                    .into_iter()
+                    .any(|at| !image.lea_refs(at).is_empty()),
+                "missing Phoenix reference to {id}"
+            );
+        }
+        let mut attributes = Variables::new();
+        if unread {
+            attributes.insert("data-unread".into(), String::new());
+        }
+        let target = StyleMatch {
+            id,
+            attributes: &attributes,
+            inline: &Variables::new(),
+            state: State::default(),
+            ancestors: &[],
+        };
+        let mut out = [0u8; 1024];
+        let original = crate::patches::font_loader::gpui_inline_shared_str(face).unwrap();
+        out[family..family + 24].copy_from_slice(&original);
+        apply_cascade(&sheet, &target, &[], |name, value| {
+            let at = style::field(name, &fields).unwrap();
+            assert!(at + 24 <= out.len());
+            // SAFETY: the initialized fixture reserves each of the verified text fields.
+            unsafe { style::apply(out.as_mut_ptr(), &fields, name, value) };
+        });
+        // SAFETY: the fixture contains a live inline or interned static family.
+        let selected = unsafe { crate::api::SharedString::bytes_at(out[family..].as_ptr(), 128) }.unwrap();
+        assert_eq!(selected, b"Tilt Neon", "{id}");
+        let scalar = |at: usize| f32::from_le_bytes(out[at + 4..at + 8].try_into().unwrap());
+        assert_eq!(scalar(fields.font_weight.unwrap()), weight, "{id}");
+        assert_eq!(
+            scalar(fields.font_size.unwrap()),
+            if id == "channel-header" { 16.0 } else { 15.0 }
+        );
+        assert_eq!(scalar(fields.line_height.unwrap()), 1.4);
+        assert_eq!(out[fields.font_style.unwrap()], u8::from(id == "cat-heading"));
+    }
 }
 
 #[test]

@@ -733,16 +733,16 @@ pub fn parse_css_variables_for_mode(css: &str, is_light: bool) -> BTreeMap<Strin
     let cleaned = strip_comments(css);
 
     // Whether each open block applies, and whether it styles the page itself.
-    let mut stack: Vec<(bool, bool)> = Vec::new();
+    let mut stack: Vec<(bool, Option<usize>)> = Vec::new();
     let mut buf = String::new();
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
 
-    let mut important = BTreeSet::new();
-    let mut flush_decl = |raw: &str, (active, page): (bool, bool), vars: &mut BTreeMap<String, String>| {
-        if !active || !page {
+    let mut priorities = BTreeMap::new();
+    let mut flush_decl = |raw: &str, (active, page): (bool, Option<usize>), vars: &mut BTreeMap<String, String>| {
+        let Some(specificity) = page.filter(|_| active) else {
             return;
-        }
+        };
         let decl = raw.trim();
         let Some((name, val)) = decl.split_once(':') else {
             return;
@@ -756,11 +756,11 @@ pub fn parse_css_variables_for_mode(css: &str, is_light: bool) -> BTreeMap<Strin
             return;
         }
         if !name.is_empty() && !val.is_empty() {
-            if priority {
-                important.insert(name.to_owned());
-            } else if important.contains(name) {
+            let rank = (priority, specificity);
+            if priorities.get(name).is_some_and(|&old| old > rank) {
                 return;
             }
+            priorities.insert(name.to_owned(), rank);
             vars.insert(name.to_owned(), val.to_owned());
         }
     };
@@ -784,41 +784,59 @@ pub fn parse_css_variables_for_mode(css: &str, is_light: bool) -> BTreeMap<Strin
             }
             '{' => {
                 let parent_active = stack.last().is_none_or(|&(active, _)| active);
-                let page = styles_the_page(&buf, is_light);
+                let page = page_specificity(&buf, is_light);
                 let active = parent_active
-                    && (page || buf.trim_start().starts_with('@') && selector_matches_mode(&buf, is_light));
+                    && (page.is_some() || buf.trim_start().starts_with('@') && selector_matches_mode(&buf, is_light));
                 stack.push((active, page));
                 buf.clear();
             }
             '}' => {
-                let block = stack.last().copied().unwrap_or((true, false));
+                let block = stack.last().copied().unwrap_or((true, None));
                 flush_decl(&buf, block, &mut vars);
                 buf.clear();
                 stack.pop();
             }
             ';' => {
-                let block = stack.last().copied().unwrap_or((true, false));
+                let block = stack.last().copied().unwrap_or((true, None));
                 flush_decl(&buf, block, &mut vars);
                 buf.clear();
             }
             _ => buf.push(ch),
         }
     }
-    let block = stack.last().copied().unwrap_or((true, false));
+    let block = stack.last().copied().unwrap_or((true, None));
     flush_decl(&buf, block, &mut vars);
     vars
 }
 
-fn styles_the_page(selectors: &str, is_light: bool) -> bool {
-    selectors.split(',').map(str::trim).any(|s| {
-        matches!(s, "*" | "body" | "html" | ":root" | "#app-mount")
-            || (s.starts_with(".theme-")
-                || s.starts_with(":root.theme-")
-                || s.starts_with("html.theme-")
-                || s.starts_with("body.theme-"))
-                && !s.contains([' ', '\n', '\t', '>', '+', '~'])
-                && selector_matches_mode(s, is_light)
-    })
+fn page_specificity(selectors: &str, is_light: bool) -> Option<usize> {
+    selectors
+        .split(',')
+        .map(str::trim)
+        .filter_map(|s| {
+            if let Some(weight) = universal_font_selector(s) {
+                return Some(weight);
+            }
+            match s {
+                "body" | "html" => Some(1),
+                ":root" => Some(256),
+                "#app-mount" => Some(65536),
+                _ if (s.starts_with(".theme-")
+                    || s.starts_with(":root.theme-")
+                    || s.starts_with("html.theme-")
+                    || s.starts_with("body.theme-"))
+                    && !s.contains([' ', '\n', '\t', '>', '+', '~'])
+                    && selector_matches_mode(s, is_light) =>
+                {
+                    Some(
+                        256 * (s.matches('.').count() + usize::from(s.starts_with(":root")))
+                            + usize::from(s.starts_with("body") || s.starts_with("html")),
+                    )
+                }
+                _ => None,
+            }
+        })
+        .max()
 }
 
 fn rgb_to_hsla(r: f32, g: f32, b: f32, a: f32) -> [f32; 4] {
@@ -874,18 +892,14 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
 const MAX_RESOLVED_VAR_LEN: usize = 64 << 10;
 const MAX_RESOLVED_VAR_STEPS: usize = 256;
 
-fn strip_important(mut val: &str) -> &str {
-    loop {
-        let trimmed = val.trim();
-        if let Some(prefix_len) = trimmed.len().checked_sub(10)
-            && trimmed.is_char_boundary(prefix_len)
-            && trimmed[prefix_len..].eq_ignore_ascii_case("!important")
-        {
-            val = &trimmed[..prefix_len];
-            continue;
-        }
-        return trimmed;
+fn strip_important(val: &str) -> &str {
+    let val = val.trim();
+    if let Some((value, suffix)) = val.rsplit_once('!')
+        && suffix.trim().eq_ignore_ascii_case("important")
+    {
+        return value.trim_end();
     }
+    val
 }
 
 fn push_capped(out: &mut String, s: &str) -> bool {
@@ -1099,7 +1113,7 @@ pub fn active_palette_for_mode(is_light: bool) -> ThemePalette {
     palette_from_css(&css, is_light)
 }
 
-fn palette_from_css(css: &str, is_light: bool) -> ThemePalette {
+pub(crate) fn palette_from_css(css: &str, is_light: bool) -> ThemePalette {
     if css.is_empty() {
         return ThemePalette::default();
     }
@@ -1367,7 +1381,7 @@ fn first_custom_family(value: &str) -> Option<String> {
 
 fn parse_font_faces(css: &str, vars: &BTreeMap<String, String>) -> Vec<FontFaceRule> {
     let stripped = strip_comments(css);
-    let mut rules = Vec::new();
+    let mut rules: Vec<FontFaceRule> = Vec::new();
     let mut rest = stripped.as_str();
     let lower = stripped.to_ascii_lowercase();
     while let Some(at) = lower[stripped.len() - rest.len()..].find("@font-face") {
@@ -1401,12 +1415,17 @@ fn parse_font_faces(css: &str, vars: &BTreeMap<String, String>) -> Vec<FontFaceR
                     if let Some(at_url) = part.to_ascii_lowercase().find("url(")
                         && let Some(url) = css_url(&part[at_url..])
                     {
-                        sources.push(FontFaceSource::Remote(url.to_owned()));
+                        // A cached browser stylesheet can contain only WOFF subsets. Leave
+                        // those families available for the native Google Fonts request.
+                        let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+                        if !path.ends_with(".woff") && !path.ends_with(".woff2") {
+                            sources.push(FontFaceSource::Remote(url.to_owned()));
+                        }
                     } else if let Some(at_local) = part.to_ascii_lowercase().find("local(") {
                         let inner = &part[at_local + 6..];
                         if let Some(end) = inner.find(')') {
                             let local_name = inner[..end].trim().trim_matches(['"', '\'']).trim();
-                            if !local_name.is_empty() {
+                            if !local_name.is_empty() && local_name.len() <= 128 {
                                 sources.push(FontFaceSource::Local(local_name.to_owned()));
                             }
                         }
@@ -1414,17 +1433,26 @@ fn parse_font_faces(css: &str, vars: &BTreeMap<String, String>) -> Vec<FontFaceR
                 }
             }
         }
-        if let Some(family) = family
-            && family.len() <= 128
-            && !sources.is_empty()
-            && !rules
-                .iter()
-                .any(|existing: &FontFaceRule| existing.family == family && existing.sources == sources)
-        {
-            sources.truncate(6);
-            rules.push(FontFaceRule { family, sources });
-            if rules.len() == 32 {
+        let Some(family) = family.filter(|name| name.len() <= 128 && !sources.is_empty()) else {
+            continue;
+        };
+        let face = if let Some(face) = rules.iter_mut().find(|face| face.family.eq_ignore_ascii_case(&family)) {
+            face
+        } else if rules.len() < 32 {
+            rules.push(FontFaceRule {
+                family,
+                sources: Vec::new(),
+            });
+            rules.last_mut().unwrap()
+        } else {
+            continue;
+        };
+        for source in sources {
+            if face.sources.len() == 6 {
                 break;
+            }
+            if !face.sources.contains(&source) {
+                face.sources.push(source);
             }
         }
     }
@@ -1442,6 +1470,7 @@ fn declared_ui_font_value(css: &str) -> Option<String> {
 fn declared_ui_font_for_mode(css: &str, is_light: bool) -> Option<String> {
     let mut index = 0;
     let mut found = None;
+    let css = strip_comments(css);
     scan_font_stylesheet(css.as_bytes(), &mut index, &mut found, is_light, 0);
     found.map(|(_, value)| value)
 }
@@ -1449,7 +1478,7 @@ fn declared_ui_font_for_mode(css: &str, is_light: bool) -> Option<String> {
 fn scan_font_stylesheet(
     bytes: &[u8],
     index: &mut usize,
-    found: &mut Option<(bool, String)>,
+    found: &mut Option<((bool, usize), String)>,
     is_light: bool,
     depth: u8,
 ) {
@@ -1498,16 +1527,23 @@ fn scan_font_stylesheet(
         }
         let selector = &bytes[start..*index];
         *index += 1;
-        if selector_is_universal(selector) || std::str::from_utf8(selector).is_ok_and(|s| styles_the_page(s, is_light))
+        if let Some(specificity) = std::str::from_utf8(selector)
+            .ok()
+            .and_then(|s| page_specificity(s, is_light))
         {
-            scan_font_declarations(bytes, index, found);
+            scan_font_declarations(bytes, index, found, specificity);
         } else {
             skip_css_block(bytes, index);
         }
     }
 }
 
-fn scan_font_declarations(bytes: &[u8], index: &mut usize, found: &mut Option<(bool, String)>) {
+fn scan_font_declarations(
+    bytes: &[u8],
+    index: &mut usize,
+    found: &mut Option<((bool, usize), String)>,
+    specificity: usize,
+) {
     while *index < bytes.len() {
         skip_css_noise(bytes, index);
         if *index >= bytes.len() {
@@ -1540,8 +1576,8 @@ fn scan_font_declarations(bytes: &[u8], index: &mut usize, found: &mut Option<(b
             // Keep the raw list so `var(--font-primary)` still resolves. The caller
             // drops stock and generic families afterwards.
             let stripped = strip_important(value);
-            let priority = stripped != value;
-            if !stripped.is_empty() && (priority || !matches!(found, Some((true, _)))) {
+            let priority = (stripped != value, specificity);
+            if !stripped.is_empty() && found.as_ref().is_none_or(|(old, _)| priority >= *old) {
                 *found = Some((priority, stripped.to_owned()));
             }
         }
@@ -1551,72 +1587,24 @@ fn scan_font_declarations(bytes: &[u8], index: &mut usize, found: &mut Option<(b
     }
 }
 
-fn selector_is_universal(selector: &[u8]) -> bool {
-    let Ok(selector) = std::str::from_utf8(selector) else {
-        return false;
-    };
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut depth = 0i32;
-    for (at, byte) in selector.bytes().enumerate() {
-        match byte {
-            b'(' => depth += 1,
-            b')' if depth > 0 => depth -= 1,
-            b',' if depth == 0 => {
-                parts.push(&selector[start..at]);
-                start = at + 1;
-            }
-            _ => {}
+// Only code exclusions have a native equivalent. A scoped :is() or :not()
+// must never turn a local font directive into a process-wide override.
+pub(crate) fn universal_font_selector(selector: &str) -> Option<usize> {
+    let mut rest = selector.trim().strip_prefix('*')?;
+    let mut weight = 0;
+    while !rest.is_empty() {
+        let (excluded, tail) = rest.strip_prefix(":not(")?.split_once(')')?;
+        let mut words = excluded.split_ascii_whitespace();
+        if !matches!(words.next()?, "code" | "pre" | "kbd" | "samp")
+            || words.next().is_some_and(|word| word != "*")
+            || words.next().is_some()
+        {
+            return None;
         }
+        weight += 1;
+        rest = tail;
     }
-    parts.push(&selector[start..]);
-    parts.into_iter().any(universal_selector_part)
-}
-
-fn universal_selector_part(part: &str) -> bool {
-    let reduced = strip_grouping_pseudos(part);
-    let reduced = reduced.trim();
-    reduced == "*"
-        || reduced.eq_ignore_ascii_case(":root")
-        || reduced.eq_ignore_ascii_case("html")
-        || reduced.eq_ignore_ascii_case("body")
-}
-
-fn strip_grouping_pseudos(part: &str) -> String {
-    let bytes = part.as_bytes();
-    let mut out = String::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if let Some(after) = grouping_pseudo_end(bytes, index) {
-            index = after;
-            continue;
-        }
-        out.push(bytes[index] as char);
-        index += 1;
-    }
-    out
-}
-
-fn grouping_pseudo_end(bytes: &[u8], index: usize) -> Option<usize> {
-    let rest = bytes.get(index..)?;
-    let name_len = [b":not(" as &[u8], b":is(", b":where("]
-        .into_iter()
-        .find(|name| rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name))?
-        .len();
-    let mut depth = 0i32;
-    for (offset, byte) in rest.iter().enumerate().skip(name_len - 1) {
-        match byte {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index + offset + 1);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    Some(weight)
 }
 
 fn skip_css_noise(bytes: &[u8], index: &mut usize) {
@@ -2148,6 +2136,33 @@ mod tests {
         assert_eq!(pal.font_code_stack, vec!["JetBrains Mono", "Fira Code", "monospace"]);
         assert_eq!(pal.font_ui.as_deref(), Some("Tilt Neon"));
         assert_eq!(pal.font_code.as_deref(), Some("JetBrains Mono"));
+    }
+
+    #[test]
+    fn scoped_pseudos_do_not_publish_a_global_face_and_page_specificity_breaks_ties() {
+        let css = r#"
+            :root { --face: 'Local Face' ! important; font-family: var(--face) !important; }
+            * { --face: Wrong !important; font-family: Wrong !important; }
+            *:is(#channel-header) { font-family: Wrong !important; }
+        "#;
+        assert_eq!(palette_from_css(css, false).font_ui_stack, ["Local Face"]);
+        assert!(declared_ui_font_value("*:not(#sidebar) { font-family: Local; }").is_none());
+    }
+
+    #[test]
+    fn face_variants_share_a_registration_and_browser_subsets_leave_google_fallback_available() {
+        let faces = parse_font_faces(
+            r#"
+            @font-face { font-family: Browser; src: url(https://fonts.gstatic.com/s/file.woff2); }
+            @font-face { font-family: Local; font-weight: 400; src: url(https://example.com/a.ttf); }
+            @font-face { font-family: Local; font-weight: 700; src: url(https://example.com/b.ttf); }
+            @font-face { font-family: Local; font-weight: 800; src: url(https://example.com/b.ttf); }
+        "#,
+            &BTreeMap::new(),
+        );
+        assert_eq!(faces.len(), 1);
+        assert_eq!(faces[0].family, "Local");
+        assert_eq!(faces[0].sources.len(), 2);
     }
 
     #[test]

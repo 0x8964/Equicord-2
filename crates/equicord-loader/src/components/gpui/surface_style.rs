@@ -748,6 +748,7 @@ fn surface_style_serializes_supported_native_inputs() {
     assert_eq!(parse("letter-spacing", "-0.02rem"), Some(Value::Scalar(1, -0.02)));
     assert_eq!(parse("letter-spacing", "normal"), Some(Value::Scalar(0, 0.0)));
     assert_eq!(parse("letter-spacing", "inherit"), Some(Value::Inherited));
+    assert!(PropertyValue::parse("letter-spacing", "var(--tracking)").is_none());
     assert_eq!(parse("border-top-width", "2px"), Some(Value::Scalar(0, 2.0)));
     assert_eq!(parse("border-top-left-radius", "25%"), None);
     assert_eq!(parse("flex-grow", "2"), Some(Value::Number(2.0)));
@@ -1003,6 +1004,9 @@ pub(super) enum PropertyValue {
 
 impl PropertyValue {
     pub(super) fn parse(property: &str, value: &str) -> Option<Self> {
+        if property == "letter-spacing" {
+            return None;
+        }
         if value.contains("var(") {
             Some(Self::Deferred(value.to_owned()))
         } else {

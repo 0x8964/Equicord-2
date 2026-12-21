@@ -435,6 +435,7 @@ unsafe extern "C-unwind" fn reuse_prepaint(
             }
         });
     let result = unsafe { original(out, window, range, context, app) };
+    crate::patches::font_loader::trace_path("cached view prepaint");
     if let Some((sites, start, source, accesses)) = before {
         // SAFETY: GPUI still owns the Window and has finished copying hitboxes.
         unsafe { inherit_replayed_scales(window, start, source, accesses, sites) };

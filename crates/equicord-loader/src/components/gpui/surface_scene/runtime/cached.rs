@@ -96,6 +96,7 @@ unsafe extern "C-unwind" fn window_replay(window: usize, range: usize) {
     };
     let _restore = RestoreAccesses(REPLAY_ACCESSES.replace(accesses.map(|accesses| (window, accesses))));
     unsafe { original(window, range) };
+    crate::patches::font_loader::trace_path("cached scene paint");
 }
 
 struct Restore(Pending);

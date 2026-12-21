@@ -27,6 +27,8 @@ const NATIVE_FONT_ENTRY_ALIGN: usize = 8;
 const SENTINEL_MISSING_FONT: &str = "__eq_missing__";
 
 static RESOLVE_FONT_TRAMP: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(windows, target_arch = "x86_64"))]
+static FONT_ID_TRAMP: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static INSTALLING: AtomicBool = AtomicBool::new(false);
 static FONT_LOADER_FAMILY: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
@@ -40,7 +42,19 @@ static CSS_FAMILY_NAMES: Interner = Interner::new("css font families", 64, 64 * 
 static FONT_FAMILIES: Mutex<Vec<&'static &'static str>> = Mutex::new(Vec::new());
 static FONT_REGISTERED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static FONT_FAILED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-static FONT_ALIASES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+#[derive(PartialEq)]
+enum FaceName {
+    Local(String),
+    Remote(String),
+}
+
+#[derive(Default)]
+struct FaceNames {
+    active: HashMap<String, FaceName>,
+    registered: HashMap<String, String>,
+}
+
+static FONT_ALIASES: LazyLock<Mutex<FaceNames>> = LazyLock::new(Mutex::default);
 type FontStack = Arc<[&'static str]>;
 static UI_STACK: LazyLock<Mutex<FontStack>> = LazyLock::new(Mutex::default);
 static CODE_STACK: LazyLock<Mutex<FontStack>> = LazyLock::new(Mutex::default);
@@ -50,8 +64,6 @@ static FONT_PENDING: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static FONT_PENDING_READY: AtomicBool = AtomicBool::new(false);
 static FONT_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
 static TEXT_SYSTEM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static PREVIOUS_UI: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
-static PREVIOUS_CODE: AtomicPtr<&'static str> = AtomicPtr::new(std::ptr::null_mut());
 static THEME_FONT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SETTINGS_LISTENER: AtomicBool = AtomicBool::new(false);
 static CAPTURE_ARGUMENT: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -132,7 +144,16 @@ const CODE_FONT_FAMILIES: [&str; 17] = [
 /// Classic Safari. Google Fonts CSS2 serves `.ttf` to this agent and `woff2` to current browsers.
 const CLASSIC_FONT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10_6_8; en-us) AppleWebKit/533.21.1";
 
-type NativeFontList = Vec<Cow<'static, [u8]>>;
+// Owned Cow<[u8]> and Vec both use capacity, pointer, length in the checked
+// registration wrapper. Only Phoenix may free buffers from its allocator.
+#[repr(C)]
+struct NativeBuffer<T> {
+    capacity: usize,
+    data: *mut T,
+    length: usize,
+}
+
+type NativeFontList = NativeBuffer<NativeBuffer<u8>>;
 
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn hookable(image: &Image, target: usize) -> Result<(), String> {
@@ -306,7 +327,7 @@ fn writes_font_result(code: &[Instruction], slow_fn: usize) -> bool {
     })
 }
 
-pub fn locate_font_loader(image: &Image) -> Result<usize, String> {
+fn font_fallback(image: &Image) -> Result<usize, String> {
     if image.arm64 {
         return Err("ARM64 argument forwarding validation is not available".to_owned());
     }
@@ -316,13 +337,15 @@ pub fn locate_font_loader(image: &Image) -> Result<usize, String> {
         return Err("gpui::text_system not found".to_owned());
     }
 
-    let slow = ts_fns
+    ts_fns
         .iter()
         .filter_map(|&f| image.function_bounds(f).map(|(s, e)| (e - s, f)))
         .min_by_key(|&(size, _)| size)
         .map(|(_, f)| f)
-        .ok_or_else(|| "gpui::text_system missing bounds".to_owned())?;
+        .ok_or_else(|| "gpui::text_system missing bounds".to_owned())
+}
 
+fn locate_font_loader(image: &Image, slow: usize) -> Result<usize, String> {
     let mut callers: Vec<usize> = image
         .call_refs(slow)
         .into_iter()
@@ -362,6 +385,68 @@ pub fn locate_font_loader(image: &Image) -> Result<usize, String> {
         Err(msg)
     }
 }
+
+// The other Win64 caller unwraps the same result locally and returns only FontId.
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn locate_font_id(image: &Image, slow: usize) -> Result<usize, String> {
+    if crate::utils::arguments::abi(image) != Ok(Abi::Win64) {
+        return Err("scalar FontId ABI only verified on Win64".into());
+    }
+    let mut found = BTreeSet::new();
+    for site in image.call_refs(slow) {
+        let Some((start, end)) = image.function_bounds(site) else {
+            continue;
+        };
+        let code = super::locate::x86_code(image, start, end);
+        let Some(at) = code.iter().position(|ins| ins.ip() as usize == site) else {
+            continue;
+        };
+        if scalar_font_call(&code, at, slow) {
+            found.insert(start);
+        }
+    }
+    let Some(entry) = found.pop_first().filter(|_| found.is_empty()) else {
+        return Err("no unique scalar FontId caller".into());
+    };
+    super::locate::x86_entry(image, entry, 2)
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn scalar_font_call(code: &[Instruction], at: usize, slow: usize) -> bool {
+    let Some([call, tag, failed, id]) = code.get(at..at + 4) else {
+        return false;
+    };
+    let Some(out) = code[..at]
+        .iter()
+        .rev()
+        .find(|ins| writes_register(ins, Register::RCX, Abi::Win64))
+    else {
+        return false;
+    };
+    let local = |ins: &Instruction| ins.memory_base() == Register::RBP && ins.memory_index() == Register::None;
+    call.mnemonic() == Mnemonic::Call
+        && call.op0_kind() == OpKind::NearBranch64
+        && call.near_branch_target() as usize == slow
+        && register_forwards_argument(code, at, Register::RDX, Register::RCX, Abi::Win64, 0)
+        && register_forwards_argument(code, at, Register::R8, Register::RDX, Abi::Win64, 0)
+        && out.code() == Code::Lea_r64_m
+        && local(out)
+        && tag.code() == Code::Cmp_rm8_imm8
+        && local(tag)
+        && tag.memory_displacement64() == out.memory_displacement64()
+        && tag.immediate8() == 0
+        && failed.mnemonic() == Mnemonic::Je
+        && id.code() == Code::Mov_r64_rm64
+        && id.op0_register() == Register::RAX
+        && local(id)
+        && id.memory_displacement64() == out.memory_displacement64().wrapping_add(8)
+        && code[at + 4..]
+            .iter()
+            .take_while(|ins| ins.mnemonic() != Mnemonic::Ret)
+            .all(|ins| !writes_register(ins, Register::RAX, Abi::Win64))
+        && code[at + 4..].iter().any(|ins| ins.mnemonic() == Mnemonic::Ret)
+}
+
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub struct FontRegistration {
@@ -490,6 +575,15 @@ enum FamilyRefused {
 }
 
 fn publish_font_family(slot: &AtomicPtr<&'static str>, family: &str) -> Result<(), FamilyRefused> {
+    publish_in(slot, family, &FAMILY_NAMES, &FONT_FAMILIES)
+}
+
+fn publish_in(
+    slot: &AtomicPtr<&'static str>,
+    family: &str,
+    names: &Interner,
+    cells: &Mutex<Vec<&'static &'static str>>,
+) -> Result<(), FamilyRefused> {
     if family.len() > MAX_FONT_FAMILY_BYTES {
         crate::log(&format!(
             "font_loader: the family name is {} bytes, longer than the {MAX_FONT_FAMILY_BYTES} kept, pick a shorter one",
@@ -497,8 +591,8 @@ fn publish_font_family(slot: &AtomicPtr<&'static str>, family: &str) -> Result<(
         ));
         return Err(FamilyRefused::TooLong);
     }
-    let name = FAMILY_NAMES.get(family).map_err(FamilyRefused::Full)?;
-    let mut families = FONT_FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
+    let name = names.get(family).map_err(FamilyRefused::Full)?;
+    let mut families = cells.lock().unwrap_or_else(|e| e.into_inner());
     let cell = match families.iter().find(|&&&known| std::ptr::eq(known, name)) {
         Some(&cell) => cell,
         None => {
@@ -601,12 +695,15 @@ fn google_font_url(url: &str) -> bool {
                     | b'='
                     | b'&'
                     | b':'
+                    | b'@'
+                    | b';'
                     | b','
             )
         })
 }
 
 fn google_face_urls(css: &str) -> Vec<&str> {
+    let mut seen = HashSet::new();
     css.split("url(")
         .skip(1)
         .filter_map(|part| {
@@ -614,10 +711,26 @@ fn google_face_urls(css: &str) -> Vec<&str> {
             let url = part[..end].trim().trim_matches(|c| c == '\'' || c == '"');
             (google_font_url(url)
                 && url.starts_with("https://fonts.gstatic.com/")
-                && (url.ends_with(".ttf") || url.ends_with(".otf")))
+                && (url.ends_with(".ttf") || url.ends_with(".otf"))
+                && seen.insert(url))
             .then_some(url)
         })
         .collect()
+}
+
+fn google_faces(encoded: &str, fetch: impl Fn(&str) -> Option<Vec<u8>>) -> Vec<String> {
+    for axes in [":wght@400;500;600;700", ""] {
+        let url = format!("https://fonts.googleapis.com/css2?family={encoded}{axes}&display=swap");
+        let Some(css) = fetch(&url).filter(|bytes| bytes.len() <= MAX_FONT_CSS_BYTES) else {
+            continue;
+        };
+        let css = String::from_utf8_lossy(&css);
+        let faces = google_face_urls(&css);
+        if !faces.is_empty() {
+            return faces.into_iter().take(MOST_FONT_FILES).map(str::to_owned).collect();
+        }
+    }
+    Vec::new()
 }
 
 fn font_stylesheet(url: &str) -> Option<Vec<u8>> {
@@ -752,7 +865,7 @@ fn queue_font_files(ttf_files: Vec<std::path::PathBuf>) -> bool {
 }
 
 fn reserve_family(family: &str) -> bool {
-    if family.is_empty() || family.len() > MAX_FONT_FAMILY_BYTES || is_font_failed(family) {
+    if family.is_empty() || family.len() > MAX_FONT_FAMILY_BYTES {
         return false;
     }
     let mut guard = FONT_REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
@@ -760,95 +873,115 @@ fn reserve_family(family: &str) -> bool {
     set.len() < MOST_FONT_FAMILIES && set.insert(family.to_ascii_lowercase())
 }
 
-fn ensure_font_face_registered(rule: styles::FontFaceRule) {
+// Phoenix registers the name embedded in the font, which may differ from
+// the CSS alias. Prefer the typographic family to the legacy family.
+fn embedded_family(bytes: &[u8]) -> Option<String> {
+    let short = |data: &[u8], at: usize| Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?) as usize);
+    let offset = |data: &[u8], at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize);
+    let record = bytes
+        .get(12..)?
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .take(short(bytes, 4)?)
+        .find(|r| &r[..4] == b"name")?;
+    let table = bytes.get(offset(record, 8)?..)?.get(..offset(record, 12)?)?;
+    let strings = table.get(short(table, 4)?..)?;
+    let names = table.get(6..)?.as_chunks::<12>().0.iter().take(short(table, 2)?);
+    let mut legacy = None;
+    for name in names {
+        let kind = short(name, 6)?;
+        let len = short(name, 8)?;
+        if !matches!(kind, 1 | 16)
+            || !matches!(short(name, 0)?, 0 | 3)
+            || len > MAX_FONT_FAMILY_BYTES * 2
+            || !len.is_multiple_of(2)
+        {
+            continue;
+        }
+        let text = strings.get(short(name, 10)?..)?.get(..len)?;
+        let units = text.as_chunks::<2>().0.iter().copied().map(u16::from_be_bytes);
+        let Ok(value) = char::decode_utf16(units).collect::<Result<String, _>>() else {
+            continue;
+        };
+        if value.is_empty() || value.len() > MAX_FONT_FAMILY_BYTES || value.chars().any(char::is_control) {
+            continue;
+        }
+        if kind == 16 {
+            return Some(value);
+        }
+        legacy.get_or_insert(value);
+    }
+    legacy
+}
+
+fn ensure_font_face_registered(rule: styles::FontFaceRule, active: &mut HashMap<String, FaceName>) {
+    use sha2::{Digest, Sha256};
     let mut remote_urls = Vec::new();
     let mut local_alias = None;
     for source in rule.sources {
         match source {
             styles::FontFaceSource::Remote(url) => remote_urls.push(url),
             styles::FontFaceSource::Local(local) => {
-                if local_alias.is_none() {
-                    local_alias = Some(local);
-                }
+                local_alias.get_or_insert(local);
             }
         }
     }
+    let family = rule.family;
     if remote_urls.is_empty() {
         if let Some(local) = local_alias {
-            FONT_ALIASES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(HashMap::new)
-                .insert(rule.family.to_ascii_lowercase(), local);
-            mark_font_failed(&rule.family, false);
+            active.insert(family.to_ascii_lowercase(), FaceName::Local(local));
         }
         return;
     }
-    if !reserve_family(&rule.family) {
+    let mut digest = Sha256::new();
+    for url in &remote_urls {
+        digest.update(url.as_bytes());
+        digest.update([0]);
+    }
+    let checksum: String = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    let key = format!("face-{checksum}");
+    active.insert(family.to_ascii_lowercase(), FaceName::Remote(key.clone()));
+    if !reserve_family(&key) {
         return;
     }
-    let family = rule.family;
-    let retry_family = family.clone();
+    let retry = key.clone();
     let spawned = std::thread::Builder::new()
         .name("equicord-font-face".to_owned())
         .spawn(move || {
-            let dir = crate::home().join("fonts").join(
-                family
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect::<String>(),
-            );
-            let mut ttf_files = Vec::new();
+            let dir = crate::home().join("fonts").join(&key);
+            let mut files = Vec::new();
+            let mut name = None;
             if std::fs::create_dir_all(&dir).is_ok() {
-                ttf_files = std::fs::read_dir(&dir)
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().is_some_and(|e| e == "ttf" || e == "otf"))
-                    .take(MOST_FONT_FILES)
-                    .collect();
-                if ttf_files.is_empty() {
-                    for (idx, url) in remote_urls.into_iter().take(MOST_FONT_FILES).enumerate() {
-                        if let Some(bytes) = crate::api::rest::download_https(&url)
-                            .filter(|b| b.len() <= MAX_FONT_FILE_BYTES && is_font_data(b))
-                        {
-                            let ext = if bytes.starts_with(b"OTTO") { "otf" } else { "ttf" };
-                            let dest = dir.join(format!("face-{idx}.{ext}"));
-                            if std::fs::write(&dest, bytes).is_ok() {
-                                ttf_files.push(dest);
-                            }
-                        } else {
-                            crate::log(&format!(
-                                "FontLoader: rejected invalid or oversized @font-face from {url}"
-                            ));
-                        }
-                    }
+                for (idx, url) in remote_urls.iter().take(MOST_FONT_FILES).enumerate() {
+                    let path = dir.join(format!("face-{idx}.ttf"));
+                    let bytes = read_font_file(&path).ok().flatten().or_else(|| {
+                        let bytes = crate::api::rest::download_https(url)
+                            .filter(|b| b.len() <= MAX_FONT_FILE_BYTES && is_font_data(b))?;
+                        std::fs::write(&path, &bytes).ok()?;
+                        Some(bytes)
+                    });
+                    let Some(bytes) = bytes else { continue };
+                    name = name.or_else(|| embedded_family(&bytes));
+                    files.push(path);
                 }
             }
-            let registered = !ttf_files.is_empty() && queue_font_files(ttf_files);
-            if !registered {
-                if let Some(local) = local_alias {
-                    FONT_ALIASES
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_or_insert_with(HashMap::new)
-                        .insert(family.to_ascii_lowercase(), local);
-                    request_font_refresh();
-                } else {
-                    mark_font_failed(&family, true);
-                }
-                if let Some(registered) = FONT_REGISTERED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    registered.remove(&family.to_ascii_lowercase());
-                }
-            } else {
-                mark_font_failed(&family, false);
+            let queued = !files.is_empty() && queue_font_files(files);
+            let alias = if queued { name } else { local_alias };
+            if let Some(alias) = alias {
+                FONT_ALIASES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .registered
+                    .insert(key, alias);
+                request_font_refresh();
+            } else if !queued {
+                trace_path("font-face download failed");
             }
         });
     if let Err(error) = spawned {
         if let Some(registered) = FONT_REGISTERED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            registered.remove(&retry_family.to_ascii_lowercase());
+            registered.remove(&retry);
         }
         crate::log(&format!("FontLoader: could not start @font-face download: {error}"));
     }
@@ -866,12 +999,12 @@ fn ensure_google_font_registered(family: String) {
     if FONT_ALIASES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|map| map.contains_key(&family.to_ascii_lowercase()))
+        .active
+        .contains_key(&family.to_ascii_lowercase())
     {
         return;
     }
-    if !reserve_family(&family) {
+    if is_font_failed(&family) || !reserve_family(&family) {
         return;
     }
     let retry_family = family.clone();
@@ -907,36 +1040,8 @@ fn ensure_google_font_registered(family: String) {
                             _ => format!("%{:02X}", b),
                         })
                         .collect();
-                    let css_url =
-                        format!("https://fonts.googleapis.com/css2?family={encoded}:wght@400;500;600;700&display=swap");
-                    // curl with a classic user agent. Discord's client has no User-Agent override, and a
-                    // current browser agent makes Google Fonts CSS2 return woff2, which this loader refuses.
-                    let Some(css) = (0..8).find_map(|attempt| {
-                        if attempt > 0 {
-                            std::thread::sleep(std::time::Duration::from_secs(2));
-                        }
-                        font_stylesheet(&css_url)
-                    }) else {
-                        crate::log(&format!("FontLoader: no CSS response for {family}"));
-                        return false;
-                    };
-                    if css.len() > MAX_FONT_CSS_BYTES {
-                        crate::log(&format!(
-                            "FontLoader: CSS for {family} exceeds the {MAX_FONT_CSS_BYTES}-byte limit"
-                        ));
-                        return false;
-                    }
-                    let css = String::from_utf8_lossy(&css);
-                    let faces = google_face_urls(&css);
-                    if faces.is_empty() {
-                        if css.contains("woff2") {
-                            crate::log(&format!(
-                                "FontLoader: Google Fonts CSS for {family} has no .ttf or .otf URL; woff2 is not loaded"
-                            ));
-                        }
-                        return false;
-                    }
-                    for (idx, url) in faces.into_iter().take(MOST_FONT_FILES).enumerate() {
+                    let faces = google_faces(&encoded, font_stylesheet);
+                    for (idx, url) in faces.iter().enumerate() {
                         let ext = if url.ends_with(".otf") { "otf" } else { "ttf" };
                         let dest = dir.join(format!("face-{idx}.{ext}"));
                         if let Some(bytes) = download_font_face(url) {
@@ -972,13 +1077,23 @@ fn ensure_google_font_registered(family: String) {
 
 // The FontLoader plugin is the user's own choice, so it wins over a theme's fonts.
 fn sync_font_loader_state() {
-    let theme = styles::active_palette_for_mode(styles::host_light_mode());
-    let previous_aliases = FONT_ALIASES.lock().unwrap_or_else(|e| e.into_inner()).take();
-    FONT_FAILED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    sync_palette(styles::active_palette_for_mode(styles::host_light_mode()));
+}
+
+fn sync_palette(theme: styles::ThemePalette) {
+    let mut active = HashMap::new();
+    // A style refresh can also come from an unrelated plugin. Keep failed
+    // downloads deduplicated and still let native lookups find installed fonts.
     let faces = theme.font_faces;
     for rule in faces.iter().take(MOST_FONT_FAMILIES).cloned() {
-        ensure_font_face_registered(rule);
+        ensure_font_face_registered(rule, &mut active);
     }
+    let aliases_changed = {
+        let mut names = FONT_ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = names.active != active;
+        names.active = active;
+        changed
+    };
     let plugin = settings_model::get_or("plugins.FontLoader.enabled", false)
         .then(|| settings_model::value("plugins.FontLoader.selectedFont"))
         .flatten()
@@ -992,7 +1107,7 @@ fn sync_font_loader_state() {
         .unwrap_or(theme.font_code_stack);
     let ui_changed = publish_stack(&UI_STACK, &ui_stack);
     let code_changed = publish_stack(&CODE_STACK, &code_stack);
-    let aliases_changed = previous_aliases != *FONT_ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+
     let ui_primary = ui_stack.first().cloned();
     let code_primary = code_stack.first().cloned();
     let slots = [&FONT_LOADER_FAMILY, &FONT_LOADER_CODE_FAMILY];
@@ -1016,11 +1131,6 @@ fn sync_font_loader_state() {
         }
     }
     let after = slots.map(|slot| slot.load(Ordering::Acquire));
-    for (index, previous) in [&PREVIOUS_UI, &PREVIOUS_CODE].into_iter().enumerate() {
-        if before[index] != after[index] {
-            previous.store(before[index], Ordering::Release);
-        }
-    }
     refresh_theme_font_active();
     if ui_changed || code_changed || aliases_changed || before != after {
         request_font_refresh();
@@ -1041,7 +1151,11 @@ fn invalidate_font_cache() {
     unsafe {
         let add_fonts: extern "C-unwind" fn(*const c_void, *mut NativeFontList) -> *mut c_void =
             std::mem::transmute(add_fonts);
-        let mut empty = NativeFontList::new();
+        let mut empty = NativeFontList {
+            capacity: 0,
+            data: std::ptr::dangling_mut(),
+            length: 0,
+        };
         if !add_fonts(text_system, &mut empty).is_null() {
             crate::log("FontLoader: TextSystem::add_fonts rejected the empty generation update");
         }
@@ -1060,7 +1174,71 @@ pub fn theme_changed() {
     }
 }
 
+static TRACE: std::sync::OnceLock<std::sync::mpsc::SyncSender<String>> = std::sync::OnceLock::new();
+
+fn start_trace() {
+    if std::env::var_os("EQUICORD_TRACE_FONTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(64);
+    if std::thread::Builder::new()
+        .name("equicord-font-trace".into())
+        .spawn(move || {
+            for event in rx {
+                crate::log(&format!("FontLoader: {event}"));
+            }
+        })
+        .is_ok()
+    {
+        let _ = TRACE.set(tx);
+    }
+}
+
+fn trace(budget: &AtomicUsize, event: impl FnOnce() -> String) {
+    if let Some(tx) = TRACE.get()
+        && budget
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+    {
+        let _ = tx.try_send(event());
+    }
+}
+
+pub(crate) fn trace_path(path: &'static str) {
+    static PATHS: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Mutex::default);
+    if let Some(tx) = TRACE.get()
+        && let Ok(mut seen) = PATHS.try_lock()
+        && seen.len() < 32
+        && seen.insert(path)
+    {
+        let _ = tx.try_send(format!("path={path}"));
+    }
+}
+
+fn trace_request(family: &str, next: Option<&str>) {
+    static REQUESTS: AtomicUsize = AtomicUsize::new(96);
+    trace(&REQUESTS, || {
+        if let Some(next) = next {
+            return format!("requested={family:?} replacement={next:?}");
+        }
+        let reason = if is_emoji_font(family) || is_icon_font(family) {
+            "icon or emoji"
+        } else if is_code_font(family) {
+            "code"
+        } else {
+            "no matching override"
+        };
+        format!("requested={family:?} skipped={reason}")
+    });
+}
+
+fn trace_resolution(family: &str, id: usize) {
+    static RESOLVED: AtomicUsize = AtomicUsize::new(96);
+    trace(&RESOLVED, || format!("selected={family:?} FontId={id}"));
+}
+
 pub fn start() {
+    start_trace();
     ensure_font_settings_listener();
     theme_changed();
 }
@@ -1151,16 +1329,33 @@ pub(crate) unsafe fn apply_css_family(slot: *mut u8, stack: &[String]) {
     if theme_fonts_disabled() {
         return;
     }
-    // SAFETY: the style field is an initialized optional SharedString. An absent value has no owner.
-    if let Some(raw) = unsafe { copy_family(slot) } {
-        let Some(current) = readable_family(&raw) else { return };
+    // SAFETY: the initialized tag is readable even when the optional family is absent.
+    let raw = unsafe { copy_family(slot) };
+    // SAFETY: the caller holds the native style throughout this write.
+    if raw.is_none() && unsafe { slot.read() } != u8::MAX {
+        return;
+    }
+    let original = raw.map(original_family);
+    if let Some(original) = original {
+        let Some(current) = readable_family(&original) else {
+            return;
+        };
         if is_icon_font(current) || is_emoji_font(current) || is_code_font(current) {
             return;
         }
     }
-    let Some(chosen) = select_from_stack(stack) else { return };
-    let Some(shared) = gpui_shared_str(&resolve_alias_or_self(chosen)) else {
+    let Some(chosen) = select_from_stack(stack).or_else(|| stack.first().map(String::as_str)) else {
         return;
+    };
+    let name = resolve_alias_or_self(chosen);
+    let shared = if let Some(original) = original.filter(|raw| raw[0] != 0) {
+        let Some(marked) = scoped_family(original, &name, stack) else {
+            return;
+        };
+        marked
+    } else {
+        let Some(shared) = gpui_shared_str(&name) else { return };
+        shared
     };
     // SAFETY: no Arc variant reaches this write. Inline and static variants own no storage.
     unsafe { slot.cast::<[u8; 24]>().write_unaligned(shared) };
@@ -1207,12 +1402,12 @@ fn install_pending_fonts(text_system: *const c_void) -> bool {
         return false;
     };
     // SAFETY: both functions were located in Phoenix's font registration path. The native allocator creates
-    // every buffer, and the typed Vec/Cow values are transferred to TextSystem::add_fonts for destruction.
+    // every buffer, and the headers are transferred to TextSystem::add_fonts for destruction.
     unsafe {
         let alloc: extern "C" fn(usize, usize) -> *mut u8 = std::mem::transmute(alloc);
         let add_fonts: extern "C-unwind" fn(*const c_void, *mut NativeFontList) -> *mut c_void =
             std::mem::transmute(add_fonts);
-        let list = alloc(list_bytes, NATIVE_FONT_ENTRY_ALIGN).cast::<Cow<'static, [u8]>>();
+        let list = alloc(list_bytes, NATIVE_FONT_ENTRY_ALIGN).cast::<NativeBuffer<u8>>();
         if list.is_null() {
             crate::log("FontLoader: Phoenix could not allocate the font list");
             requeue_fonts(fonts);
@@ -1227,12 +1422,21 @@ fn install_pending_fonts(text_system: *const c_void) -> bool {
                 break;
             }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
-            let bytes = Vec::from_raw_parts(data, bytes.len(), bytes.len());
-            list.add(count).write(Cow::Owned(bytes));
+            list.add(count).write(NativeBuffer {
+                capacity: bytes.len(),
+                data,
+                length: bytes.len(),
+            });
             count += 1;
         }
-        let mut owned = std::mem::ManuallyDrop::new(Vec::from_raw_parts(list, count, fonts.len()));
-        let accepted = add_fonts(text_system, &mut *owned).is_null();
+        let mut owned = NativeFontList {
+            capacity: fonts.len(),
+            data: list,
+            length: count,
+        };
+        let accepted = add_fonts(text_system, &mut owned).is_null();
+        static BATCHES: AtomicUsize = AtomicUsize::new(32);
+        trace(&BATCHES, || format!("add_fonts count={count} accepted={accepted}"));
         if !accepted {
             crate::log("FontLoader: TextSystem::add_fonts rejected downloaded fonts");
         }
@@ -1247,8 +1451,6 @@ fn install_pending_fonts(text_system: *const c_void) -> bool {
 struct FamilyPlan<'a> {
     ui: Option<&'a str>,
     code: Option<&'a str>,
-    last_ui: Option<&'a str>,
-    last_code: Option<&'a str>,
 }
 
 fn is_emoji_font(family: &str) -> bool {
@@ -1299,14 +1501,8 @@ fn replacement<'a>(family: &str, plan: &FamilyPlan<'a>) -> Option<&'a str> {
     {
         return None;
     }
-    if plan.last_code.is_some_and(|last| family.eq_ignore_ascii_case(last)) && !is_ui_font(family) {
-        return Some(plan.code.unwrap_or("gg sans mono"));
-    }
     if is_code_font(family) {
         return plan.code;
-    }
-    if plan.last_ui.is_some_and(|last| family.eq_ignore_ascii_case(last)) {
-        return Some(plan.ui.unwrap_or("gg sans"));
     }
     if is_ui_font(family) {
         return plan.ui;
@@ -1328,21 +1524,16 @@ fn current_plan() -> FamilyPlan<'static> {
     FamilyPlan {
         ui: load_published(&FONT_LOADER_FAMILY),
         code: load_published(&FONT_LOADER_CODE_FAMILY),
-        last_ui: load_published(&PREVIOUS_UI),
-        last_code: load_published(&PREVIOUS_CODE),
     }
 }
 
 fn refresh_theme_font_active() {
-    let active = [
-        &FONT_LOADER_FAMILY,
-        &FONT_LOADER_CODE_FAMILY,
-        &PREVIOUS_UI,
-        &PREVIOUS_CODE,
-    ]
-    .iter()
-    .any(|slot| !slot.load(Ordering::Acquire).is_null());
-    THEME_FONT_ACTIVE.store(active, Ordering::Release);
+    // Cached copies can still contain marked styles after a theme is disabled.
+    if !FONT_LOADER_FAMILY.load(Ordering::Acquire).is_null()
+        || !FONT_LOADER_CODE_FAMILY.load(Ordering::Acquire).is_null()
+    {
+        THEME_FONT_ACTIVE.store(true, Ordering::Release);
+    }
 }
 
 /// Inline text, or a `&'static str`. `Arc<str>` (tag `0x19`) is left alone in `Style` so its count is not leaked.
@@ -1387,6 +1578,8 @@ fn readable_family_in_detour(raw: &[u8; 24]) -> Option<&str> {
 struct ComputedFamilies {
     originals: HashMap<[u8; 24], [u8; 24]>,
     replacements: HashMap<[u8; 24], HashMap<&'static str, [u8; 24]>>,
+    scoped: HashMap<[u8; 24], (u64, FontStack)>,
+    by_stack: HashMap<[u8; 24], HashMap<Vec<String>, [u8; 24]>>,
 }
 
 static COMPUTED: LazyLock<Mutex<ComputedFamilies>> = LazyLock::new(Mutex::default);
@@ -1402,6 +1595,38 @@ fn original_family(raw: [u8; 24]) -> [u8; 24] {
         .get(&raw)
         .copied()
         .unwrap_or(raw)
+}
+
+fn scoped_family(original: [u8; 24], name: &str, stack: &[String]) -> Option<[u8; 24]> {
+    if name.is_empty() || name.len() > MAX_FONT_FAMILY_BYTES || stack.len() > MOST_FONT_FAMILIES {
+        return None;
+    }
+    let revision = styles::theme_revision();
+    let mut families = COMPUTED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&raw) = families.by_stack.get(&original).and_then(|names| names.get(stack))
+        && readable_family(&raw) == Some(name)
+    {
+        families.scoped.get_mut(&raw)?.0 = revision;
+        return Some(raw);
+    }
+    if families.originals.len() >= MOST_FONT_FAMILIES * MOST_FONT_FAMILIES {
+        return None;
+    }
+    let interned: FontStack = stack
+        .iter()
+        .map(|name| CSS_FAMILY_NAMES.get(name))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let raw = static_family(Box::leak(name.into()));
+    families.originals.insert(raw, original);
+    families
+        .by_stack
+        .entry(original)
+        .or_default()
+        .insert(stack.to_vec(), raw);
+    families.scoped.insert(raw, (revision, interned));
+    THEME_FONT_ACTIVE.store(true, Ordering::Release);
+    Some(raw)
 }
 
 fn computed_family(original: [u8; 24], name: &str) -> Option<[u8; 24]> {
@@ -1455,6 +1680,7 @@ pub(crate) fn apply_computed_font(style: *mut u8, offset: usize) {
     let Some(raw) = (unsafe { copy_family(style.add(offset)) }) else {
         return;
     };
+    trace_path("computed style");
     let Some(shared) = styled_family(raw, &current_plan()) else {
         return;
     };
@@ -1467,12 +1693,19 @@ pub(crate) fn apply_computed_font(style: *mut u8, offset: usize) {
 }
 
 fn resolve_alias_or_self(family: &str) -> Cow<'_, str> {
-    FONT_ALIASES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|map| map.get(&family.to_ascii_lowercase()).cloned())
-        .map_or(Cow::Borrowed(family), Cow::Owned)
+    let names = FONT_ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    if names.active.is_empty() {
+        return Cow::Borrowed(family);
+    }
+    match names.active.get(&family.to_ascii_lowercase()) {
+        Some(FaceName::Local(name)) => Cow::Owned(name.clone()),
+        Some(FaceName::Remote(key)) => names
+            .registered
+            .get(key)
+            .cloned()
+            .map_or(Cow::Borrowed(family), Cow::Owned),
+        None => Cow::Borrowed(family),
+    }
 }
 
 fn stack_for_replacement(next: &str, plan: &FamilyPlan<'_>) -> Option<FontStack> {
@@ -1488,24 +1721,36 @@ fn stack_for_replacement(next: &str, plan: &FamilyPlan<'_>) -> Option<FontStack>
 }
 
 pub(crate) fn flush_pending_fonts() {
+    if FONT_PENDING_READY.load(Ordering::Acquire) {
+        let text_system = TEXT_SYSTEM.load(Ordering::Acquire);
+        // A successful batch already clears the resolver cache and advances the window generation.
+        let dirty = FONT_CACHE_DIRTY.swap(false, Ordering::AcqRel);
+        if install_pending_fonts(text_system) {
+            gpui::redraw_workspace();
+            return;
+        }
+        if dirty {
+            FONT_CACHE_DIRTY.store(true, Ordering::Release);
+        }
+    }
     if FONT_CACHE_DIRTY.load(Ordering::Acquire) {
         invalidate_font_cache();
-    }
-    if !FONT_PENDING_READY.load(Ordering::Acquire) {
-        return;
-    }
-    let text_system = TEXT_SYSTEM.load(Ordering::Acquire);
-    if install_pending_fonts(text_system) {
-        gpui::redraw_workspace();
     }
 }
 
 // Win64 returns this pair through a hidden first argument. SysV uses two registers.
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy)]
 struct FontResult {
     tag: usize,
-    id: usize,
+    id: std::mem::MaybeUninit<usize>,
+}
+
+impl FontResult {
+    fn font_id(self) -> Option<usize> {
+        // SAFETY: the successful result stores both words. Failure initializes only the tag.
+        (self.tag == 1).then(|| unsafe { self.id.assume_init() })
+    }
 }
 
 type ResolveFont = extern "C-unwind" fn(*const c_void, *const NativeFont) -> FontResult;
@@ -1537,74 +1782,120 @@ unsafe fn resolve_candidates(
         resolve(text_system, &scratch)
     };
     let mut missing = None;
-    for (index, candidate) in candidates.iter().enumerate() {
-        if is_font_failed(candidate) {
-            continue;
-        }
-        let Some(shared) = gpui_shared_str(&resolve_alias_or_self(candidate)) else {
+    for &candidate in candidates {
+        let name = resolve_alias_or_self(candidate);
+        let Some(shared) = gpui_shared_str(&name) else { continue };
+        let result = lookup(shared);
+        let Some(id) = result.font_id() else {
+            trace_path("missing font");
             continue;
         };
-        let result = lookup(shared);
-        if index + 1 == candidates.len() || is_builtin_font_family(candidate) {
-            return Some(result);
+        if !is_builtin_font_family(candidate) {
+            let fallback = missing.get_or_insert_with(|| {
+                lookup(gpui_inline_shared_str(SENTINEL_MISSING_FONT).unwrap_or_default()).font_id()
+            });
+            if *fallback == Some(id) {
+                trace_path("native fallback");
+                continue;
+            }
         }
-        let fallback =
-            missing.get_or_insert_with(|| lookup(gpui_inline_shared_str(SENTINEL_MISSING_FONT).unwrap_or_default()));
-        if result != *fallback {
-            return Some(result);
-        }
+        trace_resolution(&name, id);
+        return Some(result);
     }
     None
 }
 
-extern "C-unwind" fn resolve_font_detour(text_system: *const c_void, font: *const NativeFont) -> FontResult {
-    let orig = RESOLVE_FONT_TRAMP.load(Ordering::Acquire);
-    // SAFETY: installed only after validating forwarding and the native result layout.
-    let resolve: ResolveFont = unsafe { std::mem::transmute(orig) };
-    let planned = std::panic::catch_unwind(|| {
-        if font.is_null()
-            || text_system.is_null()
-            || !THEME_FONT_ACTIVE.load(Ordering::Acquire)
-            || theme_fonts_disabled()
-            || crate::components::theme_engine::stock_overlay()
-        {
-            return None;
-        }
+unsafe fn themed_font(
+    resolve: ResolveFont,
+    text_system: *const c_void,
+    font: *const NativeFont,
+    plan: &FamilyPlan<'_>,
+) -> Option<FontResult> {
+    let (replacement, original) = std::panic::catch_unwind(|| {
         // SAFETY: the validated font starts with a live SharedString.
         let raw = unsafe { copy_family(font.cast()) }?;
         let original = original_family(raw);
         let family = readable_family_in_detour(&original)?;
-        let plan = current_plan();
-        let next = planned_family(family, &plan, original != raw).or_else(|| {
+        if original != raw
+            && let Some((revision, stack)) = COMPUTED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .scoped
+                .get(&raw)
+                .cloned()
+            && revision == styles::theme_revision()
+        {
+            let first = *stack.first()?;
+            trace_request(family, Some(first));
+            return Some((Some((first, Some(stack))), Some(original)));
+        }
+        let next = planned_family(family, plan, original != raw).or_else(|| {
             [plan.ui, plan.code]
                 .into_iter()
                 .flatten()
-                .find(|&primary| primary == family)
+                .find(|&primary| primary.eq_ignore_ascii_case(family))
         });
+        trace_request(family, next);
         Some((
-            next.map(|name| (name, stack_for_replacement(name, &plan))),
+            next.map(|name| (name, stack_for_replacement(name, plan))),
             (original != raw).then_some(original),
         ))
     })
     .ok()
-    .flatten();
-    let Some((replacement, original)) = planned else {
-        return resolve(text_system, font);
-    };
+    .flatten()?;
     if let Some((next, stack)) = replacement {
         let single = [next];
         let candidates = stack.as_deref().unwrap_or(&single);
         // SAFETY: the caller's borrow remains live and the trampoline receives only borrowed copies.
         if let Some(result) = unsafe { resolve_candidates(resolve, text_system, font, candidates) } {
+            return Some(result);
+        }
+    }
+    let original = original?;
+    // SAFETY: this is the inline or static family saved before the computed style was changed.
+    let scratch = unsafe { NativeFont::with_family(font, original) };
+    Some(resolve(text_system, &scratch))
+}
+
+fn active_for(text_system: *const c_void, font: *const NativeFont) -> bool {
+    THEME_FONT_ACTIVE.load(Ordering::Acquire)
+        && !font.is_null()
+        && !text_system.is_null()
+        && !theme_fonts_disabled()
+        && !crate::components::theme_engine::stock_overlay()
+}
+
+extern "C-unwind" fn resolve_font_detour(text_system: *const c_void, font: *const NativeFont) -> FontResult {
+    // SAFETY: the pair-returning entry was validated and its trampoline was published first.
+    let resolve: ResolveFont = unsafe { std::mem::transmute(RESOLVE_FONT_TRAMP.load(Ordering::Acquire)) };
+    if active_for(text_system, font) {
+        trace_path("resolve_font");
+        // SAFETY: the native call borrows both arguments for the duration of resolution.
+        if let Some(result) = unsafe { themed_font(resolve, text_system, font, &current_plan()) } {
             return result;
         }
     }
-    if let Some(original) = original {
-        // SAFETY: this is the inline or static family saved before the computed style was changed.
-        let scratch = unsafe { NativeFont::with_family(font, original) };
-        return resolve(text_system, &scratch);
-    }
     resolve(text_system, font)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+extern "C-unwind" fn font_id_detour(text_system: *const c_void, font: *const NativeFont) -> usize {
+    if active_for(text_system, font) {
+        trace_path("font_id");
+        // SAFETY: both entries forward these borrows into the same fallback function.
+        // Probe through the pair trampoline so a failed lookup never unwraps an absent id.
+        let resolve: ResolveFont = unsafe { std::mem::transmute(RESOLVE_FONT_TRAMP.load(Ordering::Acquire)) };
+        // SAFETY: the caller keeps the source font alive across all synchronous probes.
+        if let Some(id) =
+            unsafe { themed_font(resolve, text_system, font, &current_plan()) }.and_then(FontResult::font_id)
+        {
+            return id;
+        }
+    }
+    // SAFETY: the validated two-argument caller returns the unwrapped id in RAX.
+    let original: extern "C-unwind" fn(*const c_void, *const NativeFont) -> usize =
+        unsafe { std::mem::transmute(FONT_ID_TRAMP.load(Ordering::Acquire)) };
+    original(text_system, font)
 }
 
 fn font_loader_enabled(disable: Option<&std::ffi::OsStr>) -> bool {
@@ -1937,7 +2228,7 @@ extern "C-unwind" fn font_capture_detour() {}
 
 #[cfg(target_arch = "aarch64")]
 fn install_enabled(image: &Image) -> String {
-    match locate_font_loader(image) {
+    match font_fallback(image).and_then(|slow| locate_font_loader(image, slow)) {
         Ok(target) => {
             match unsafe { Hook::install(target, resolve_font_detour as *const () as usize, &RESOLVE_FONT_TRAMP) } {
                 Ok(h) => {
@@ -1956,9 +2247,27 @@ fn install_enabled(image: &Image) -> String {
     }
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn install_font_id(image: &Image, entry: Result<usize, String>) -> String {
+    let result = entry.and_then(|entry| {
+        // SAFETY: the scalar entry unwraps the same slow call and passed the Win64 forwarding check.
+        unsafe { Hook::install(entry, font_id_detour as *const () as usize, &FONT_ID_TRAMP) }.map(|hook| {
+            std::mem::forget(hook);
+            format!("FontId at {:#x}", entry - image.base)
+        })
+    });
+    result.unwrap_or_else(|error| format!("FontId unavailable: {error}"))
+}
+
 #[cfg(target_arch = "x86_64")]
 fn install_enabled(image: &Image) -> String {
-    match locate_font_loader(image) {
+    let slow = match font_fallback(image) {
+        Ok(target) => target,
+        Err(error) => return format!("FontLoader: {error}"),
+    };
+    #[cfg(windows)]
+    let scalar = locate_font_id(image, slow);
+    match locate_font_loader(image, slow) {
         Ok(target) => match hookable(image, target) {
             Ok(()) => {
                 // SAFETY: the candidate validator checks the result and argument registers for this ABI.
@@ -1967,10 +2276,13 @@ fn install_enabled(image: &Image) -> String {
                         std::mem::forget(h);
                         INSTALLED.store(true, Ordering::Release);
                         ensure_font_settings_listener();
-                        format!(
+                        let status = format!(
                             "FontLoader: hooked TextSystem::resolve_font at {:#x}",
                             target - image.base
-                        )
+                        );
+                        #[cfg(windows)]
+                        let status = format!("{status}, {}", install_font_id(image, scalar));
+                        status
                     }
                     Err(error) => format!("FontLoader: hook failed: {error}"),
                 }
@@ -2052,11 +2364,18 @@ mod tests {
         assert_eq!(std::mem::size_of::<Cow<'static, [u8]>>(), NATIVE_FONT_ENTRY_SIZE);
         assert_eq!(std::mem::align_of::<Cow<'static, [u8]>>(), NATIVE_FONT_ENTRY_ALIGN);
 
-        let mut fonts = NativeFontList::with_capacity(2);
+        assert_eq!(size_of::<NativeFontList>(), NATIVE_FONT_ENTRY_SIZE);
+        assert_eq!(size_of::<NativeBuffer<u8>>(), NATIVE_FONT_ENTRY_SIZE);
+        let mut fonts: Vec<Cow<'static, [u8]>> = Vec::with_capacity(2);
         fonts.push(Cow::Owned(vec![1u8, 2, 3]));
-        // SAFETY: this test deliberately reads the three-word Vec header passed through the native ABI.
-        let header = unsafe { std::slice::from_raw_parts((&fonts as *const NativeFontList).cast::<usize>(), 3) };
+        // SAFETY: the owned fixture initializes all three words of both headers.
+        let header = unsafe { std::slice::from_raw_parts((&raw const fonts).cast::<usize>(), 3) };
         assert_eq!(header, [fonts.capacity(), fonts.as_ptr() as usize, fonts.len()]);
+        // SAFETY: the owned variant holds the three initialized Vec words.
+        let entry = unsafe { &*fonts.as_ptr().cast::<NativeBuffer<u8>>() };
+        assert_eq!(entry.capacity, 3);
+        assert_eq!(entry.data.cast_const(), fonts[0].as_ptr());
+        assert_eq!(entry.length, 3);
     }
 
     #[test]
@@ -2065,6 +2384,49 @@ mod tests {
         assert!(is_font_data(b"OTTOfont"));
         assert!(!is_font_data(b"<html>"));
         assert!(!is_font_data(b"OT"));
+    }
+
+    #[test]
+    fn reads_the_family_from_the_downloaded_tilt_neon_fixture() {
+        let Some(path) = std::env::var_os("EQUICORD_TEST_TILT_TTF") else {
+            return;
+        };
+        let bytes = read_font_file(std::path::Path::new(&path))
+            .unwrap()
+            .expect("TrueType face");
+        assert_eq!(embedded_family(&bytes).as_deref(), Some("Tilt Neon"));
+    }
+
+    #[test]
+    fn a_remote_alias_uses_the_embedded_typographic_name_and_refuses_a_truncated_table() {
+        let mut bytes = vec![0u8; 12 + 16];
+        bytes[4..6].copy_from_slice(&1u16.to_be_bytes());
+        bytes[12..16].copy_from_slice(b"name");
+        bytes[20..24].copy_from_slice(&28u32.to_be_bytes());
+        bytes[24..28].copy_from_slice(&44u32.to_be_bytes());
+        for word in [0u16, 2, 30, 3, 1, 0, 1, 6, 0, 3, 1, 0, 16, 8, 6] {
+            bytes.extend(word.to_be_bytes());
+        }
+        bytes.extend("OldFace".encode_utf16().flat_map(u16::to_be_bytes));
+        assert_eq!(embedded_family(&bytes).as_deref(), Some("Face"));
+        bytes.pop();
+        assert_eq!(embedded_family(&bytes), None);
+    }
+
+    #[test]
+    fn a_single_weight_family_can_use_the_default_face_once() {
+        let attempts = std::cell::Cell::new(0);
+        let faces = google_faces("Tilt+Neon", |url| {
+            assert!(google_font_url(url));
+            attempts.set(attempts.get() + 1);
+            if url.contains(":wght") {
+                return None;
+            }
+            assert_eq!(url, "https://fonts.googleapis.com/css2?family=Tilt+Neon&display=swap");
+            Some(b"url(https://fonts.gstatic.com/s/a.ttf) url(https://fonts.gstatic.com/s/a.ttf)".to_vec())
+        });
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(faces, ["https://fonts.gstatic.com/s/a.ttf"]);
     }
 
     #[test]
@@ -2092,8 +2454,6 @@ mod tests {
         let plan = FamilyPlan {
             ui: Some("Tilt Neon"),
             code: None,
-            last_ui: None,
-            last_code: None,
         };
         for ui in [
             "gg sans",
@@ -2130,34 +2490,25 @@ mod tests {
         let with_code = FamilyPlan {
             ui: Some("Tilt Neon"),
             code: Some("JetBrains Mono"),
-            last_ui: None,
-            last_code: None,
         };
         assert_eq!(replacement("monospace", &with_code), Some("JetBrains Mono"));
         assert_eq!(replacement("Lilex", &with_code), Some("JetBrains Mono"));
         assert_eq!(replacement("Segoe UI Emoji", &with_code), None);
-        let cleared = FamilyPlan {
-            ui: None,
-            code: None,
-            last_ui: Some("Tilt Neon"),
-            last_code: Some("JetBrains Mono"),
-        };
-        assert_eq!(replacement("Tilt Neon", &cleared), Some("gg sans"));
-        assert_eq!(replacement("JetBrains Mono", &cleared), Some("gg sans mono"));
+        let cleared = FamilyPlan { ui: None, code: None };
+        assert_eq!(replacement("Tilt Neon", &cleared), None);
+        assert_eq!(replacement("JetBrains Mono", &cleared), None);
         assert_eq!(replacement("gg sans", &cleared), None);
     }
 
     #[test]
-    fn cached_custom_families_follow_a_theme_change_across_multiple_surfaces() {
+    fn unmarked_custom_families_do_not_belong_to_a_previous_theme() {
         let plan = FamilyPlan {
             ui: Some("Tilt Neon"),
             code: Some("Lilex"),
-            last_ui: Some("Other UI"),
-            last_code: Some("Other Mono"),
         };
-        assert_eq!(replacement("other ui", &plan), Some("Tilt Neon"));
-        assert_eq!(replacement("Other Mono", &plan), Some("Lilex"));
-        assert_eq!(replacement("Other UI", &plan), Some("Tilt Neon"));
+        assert_eq!(replacement("other ui", &plan), None);
+        assert_eq!(replacement("Other Mono", &plan), None);
+        assert_eq!(replacement("Other UI", &plan), None);
         assert_eq!(replacement("Unrelated", &plan), None);
     }
 
@@ -2166,21 +2517,12 @@ mod tests {
         let shared = FamilyPlan {
             ui: Some("Tilt Neon"),
             code: Some("Tilt Neon"),
-            last_ui: None,
-            last_code: None,
         };
         let changed = FamilyPlan {
             ui: Some("Inter"),
             code: Some("Lilex"),
-            last_ui: Some("Other"),
-            last_code: Some("Other"),
         };
-        let cleared = FamilyPlan {
-            ui: None,
-            code: None,
-            last_ui: Some("Inter"),
-            last_code: Some("Lilex"),
-        };
+        let cleared = FamilyPlan { ui: None, code: None };
         for (face, expected) in [("ABC Ginto Discord", "Inter"), ("Consolas", "Lilex")] {
             let original = gpui_inline_shared_str(face).unwrap();
             let cached = styled_family(original, &shared).unwrap();
@@ -2190,12 +2532,6 @@ mod tests {
             assert_eq!(readable_family(&updated), Some(expected));
             assert_eq!(styled_family(cached, &cleared), Some(original));
             assert_eq!(styled_family(updated, &cleared), Some(original));
-            let stock = FamilyPlan {
-                last_ui: Some(face),
-                last_code: Some(face),
-                ..cleared
-            };
-            assert_eq!(styled_family(cached, &stock), Some(original));
         }
         assert_eq!(styled_family([0x19; 24], &shared), None);
         assert_eq!(
@@ -2227,6 +2563,27 @@ mod tests {
         arc_live[16..24].copy_from_slice(&13usize.to_le_bytes());
         assert!(readable_family(&arc_live).is_none());
         assert_eq!(readable_family_in_detour(&arc_live), Some(".SystemUIFont"));
+        let plan = FamilyPlan {
+            ui: Some("Tilt Neon"),
+            code: None,
+        };
+        let font = NativeFont {
+            family: arc_live,
+            attributes: [std::mem::MaybeUninit::uninit(); 24],
+        };
+        extern "C-unwind" fn resolve(_: *const c_void, font: *const NativeFont) -> FontResult {
+            // SAFETY: the fixture supplies the live borrowed font or a scratch copy.
+            let name = readable_family_in_detour(unsafe { &(*font).family }).unwrap();
+            FontResult {
+                tag: 1,
+                id: std::mem::MaybeUninit::new(if name == "Tilt Neon" { 42 } else { 7 }),
+            }
+        }
+        // SAFETY: the fake Arc and its counts stay live throughout both callbacks.
+        let result = unsafe { themed_font(resolve, std::ptr::null(), &font, &plan) };
+        assert_eq!(result.and_then(FontResult::font_id), Some(42));
+        assert_eq!(arc_inner._counts, [1, 1]);
+        assert_eq!(font.family, arc_live);
 
         let text = "gg sans";
         let mut raw = [0u8; 24];
@@ -2307,24 +2664,30 @@ mod tests {
 
     #[test]
     fn changing_the_font_reuses_one_cell_per_family_up_to_the_cap() {
-        assert_eq!(publish_font_family(&FONT_LOADER_FAMILY, "nobody sans"), Ok(()));
-        let first = FONT_LOADER_FAMILY.load(Ordering::Acquire);
+        // Exhaust an isolated pool so the resolver tests can use the real theme stacks.
+        let slot = AtomicPtr::new(std::ptr::null_mut());
+        let names = Interner::new(
+            "test families",
+            MOST_FONT_FAMILIES,
+            MOST_FONT_FAMILIES * MAX_FONT_FAMILY_BYTES,
+        );
+        let cells = Mutex::new(Vec::new());
+        let publish = |name: &str| publish_in(&slot, name, &names, &cells);
+        assert_eq!(publish("nobody sans"), Ok(()));
+        let first = slot.load(Ordering::Acquire);
         let started = std::time::Instant::now();
         for _ in 0..10_000 {
-            publish_font_family(&FONT_LOADER_FAMILY, "nobody sans").unwrap();
+            publish("nobody sans").unwrap();
         }
         eprintln!("10,000 cached family publications: {:?}", started.elapsed());
-        assert_eq!(FONT_LOADER_FAMILY.load(Ordering::Acquire), first);
+        assert_eq!(slot.load(Ordering::Acquire), first);
         for index in 0..1000 {
-            let _ = publish_font_family(&FONT_LOADER_FAMILY, &format!("nobody sans {index}"));
+            let _ = publish(&format!("nobody sans {index}"));
         }
-        assert_eq!(publish_font_family(&FONT_LOADER_FAMILY, "nobody sans"), Ok(()));
-        assert_eq!(FONT_LOADER_FAMILY.load(Ordering::Acquire), first);
-        assert_eq!(
-            publish_font_family(&FONT_LOADER_FAMILY, "nobody serif"),
-            Err(FamilyRefused::Full(PoolFull))
-        );
-        assert_eq!(FONT_FAMILIES.lock().unwrap().len(), MOST_FONT_FAMILIES);
+        assert_eq!(publish("nobody sans"), Ok(()));
+        assert_eq!(slot.load(Ordering::Acquire), first);
+        assert_eq!(publish("nobody serif"), Err(FamilyRefused::Full(PoolFull)));
+        assert_eq!(cells.lock().unwrap().len(), MOST_FONT_FAMILIES);
     }
 
     #[test]
@@ -2349,10 +2712,22 @@ mod tests {
             let at = |address: usize| Address(address - image.base);
             let mut pins = Pins::open(&image, "font_loader");
             let args = resolve_font_arguments(crate::utils::arguments::abi(&image).unwrap()).unwrap();
-            let resolve_font = locate_font_loader(&image)
+            let resolve_font = font_fallback(&image)
+                .and_then(|slow| locate_font_loader(&image, slow))
                 .and_then(|target| super::super::locate::x86_entry(&image, target, args.len()));
             if variable == "EQUICORD_TEST_PE" {
                 assert!(resolve_font.is_ok(), "{resolve_font:?}");
+                let slow = font_fallback(&image).unwrap();
+                let scalar = locate_font_id(&image, slow).expect("Win64 FontId");
+                assert_ne!(scalar, resolve_font.as_ref().copied().unwrap());
+                let (_, end) = image.function_bounds(scalar).unwrap();
+                let mut code = super::super::locate::x86_code(&image, scalar, end);
+                let at = (0..code.len()).find(|&at| scalar_font_call(&code, at, slow)).unwrap();
+                code[at + 3].set_op0_register(Register::RCX);
+                assert!(!scalar_font_call(&code, at, slow), "FontId must return through RAX");
+                let registration = locate_font_registration(&image).unwrap();
+                text_system_source(&image, &registration).expect("TextSystem receiver");
+                pins.address("font_id", scalar);
             }
             pins.pin("resolve_font", resolve_font.ok().map(at));
             let fonts = locate_font_registration(&image).ok();
@@ -2368,7 +2743,7 @@ mod tests {
         };
         if image.arm64 {
             assert_eq!(
-                locate_font_loader(&image).unwrap_err(),
+                font_fallback(&image).unwrap_err(),
                 "ARM64 argument forwarding validation is not available"
             );
         }
@@ -2552,6 +2927,109 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn windows_font_id_and_pair_detours_resolve_the_same_run_without_taking_ownership() {
+        let _home = settings_model::tests::Home::new("font-id");
+        extern "C-unwind" fn lookup(_: *const c_void, font: *const NativeFont) -> FontResult {
+            // SAFETY: the fixture initializes every attribute byte and lends the font to this call.
+            let font = unsafe { &*font };
+            // SAFETY: the fixture initialized the complete tail.
+            assert!(font.attributes.iter().all(|b| unsafe { b.assume_init() } == 77));
+            let name = readable_family_in_detour(&font.family).unwrap();
+            if name == "Absent" {
+                return FontResult {
+                    tag: 0,
+                    id: std::mem::MaybeUninit::uninit(),
+                };
+            }
+            let id = match name {
+                "Another Face" => 101,
+                "Tilt Neon" => 102,
+                _ => 7,
+            };
+            FontResult {
+                tag: 1,
+                id: std::mem::MaybeUninit::new(id),
+            }
+        }
+        extern "C-unwind" fn stock(_: *const c_void, _: *const NativeFont) -> usize {
+            9
+        }
+        RESOLVE_FONT_TRAMP.store(lookup as *const () as usize, Ordering::Release);
+        FONT_ID_TRAMP.store(stock as *const () as usize, Ordering::Release);
+        let system = std::ptr::dangling::<u8>().cast();
+        let attributes = [std::mem::MaybeUninit::new(77); 24];
+        let css = r#"
+            @import url('https://fonts.googleapis.com/css2?family=Tilt+Neon&display=swap');
+            :root {
+                --font-primary: 'Tilt Neon', system-ui, sans-serif;
+                --font-display: 'Tilt Neon', system-ui, sans-serif;
+                --font-headline: 'Tilt Neon', system-ui, sans-serif;
+            }
+            *:not(code):not(code *):not(pre):not(pre *):not(kbd):not(samp) {
+                font-family: 'Tilt Neon', system-ui, sans-serif !important;
+            }
+        "#;
+        // The fake resolver already has this family. Never start a download in the test.
+        reserve_family("Tilt Neon");
+        sync_palette(styles::palette_from_css(css, false));
+        assert_eq!(current_plan().ui, Some("Tilt Neon"));
+        let mut runs = [
+            gpui_inline_shared_str("gg sans").unwrap(),
+            static_family("ABC Ginto Discord Nord"),
+            static_family(".SystemUIFont"),
+        ]
+        .map(|family| (family, NativeFont { family, attributes }));
+        for (_, font) in &mut runs {
+            // Direct text constructors can skip Style resolution entirely.
+            assert_eq!(font_id_detour(system, font), 102);
+            assert_eq!(resolve_font_detour(system, font).font_id(), Some(102));
+            apply_computed_font(font.family.as_mut_ptr(), 0);
+            assert_eq!(readable_family(&font.family), Some("Tilt Neon"));
+            assert_eq!(font_id_detour(system, font), 102);
+        }
+        sync_palette(styles::ThemePalette::default());
+        for (original, mut font) in runs {
+            assert_eq!(font_id_detour(system, &font), 7);
+            apply_computed_font(font.family.as_mut_ptr(), 0);
+            assert_eq!(font.family, original);
+        }
+        for (face, target, expected) in [
+            (gpui_inline_shared_str("gg sans").unwrap(), "Tilt Neon", 102),
+            (static_family("ABC Ginto Discord Nord"), "Another Face", 101),
+            (static_family(".SystemUIFont"), "Tilt Neon", 102),
+        ] {
+            let mut font = NativeFont {
+                family: face,
+                attributes,
+            };
+            let stack = ["Absent".to_owned(), "Missing".to_owned(), target.to_owned()];
+            // SAFETY: this fixture holds a live, non-owning family in the native slot.
+            unsafe { apply_css_family(font.family.as_mut_ptr(), &stack) };
+            let cached = font.family;
+            assert_eq!(font_id_detour(system, &font), expected);
+            assert_eq!(resolve_font_detour(system, &font).font_id(), Some(expected));
+            assert_eq!(font.family, cached);
+            assert_eq!(original_family(cached), face);
+        }
+        for family in [
+            "gg sans mono",
+            "Segoe UI Emoji",
+            "Segoe Fluent Icons",
+            "Noto Sans Arabic",
+        ] {
+            let font = NativeFont {
+                family: static_family(family),
+                attributes,
+            };
+            assert_eq!(font_id_detour(system, &font), 9);
+            assert_eq!(resolve_font_detour(system, &font).font_id(), Some(7));
+        }
+        RESOLVE_FONT_TRAMP.store(0, Ordering::Release);
+        FONT_ID_TRAMP.store(0, Ordering::Release);
+    }
+
+    #[test]
     fn resolving_fallbacks_preserves_the_original_arc_and_returns_both_words() {
         extern "C-unwind" fn resolve(system: *const c_void, font: *const NativeFont) -> FontResult {
             // SAFETY: the test supplies an initialized font and a borrowed counter.
@@ -2562,7 +3040,7 @@ mod tests {
             let name = readable_family(&font.family).unwrap();
             FontResult {
                 tag: 1,
-                id: if name == "Tilt Neon" { 42 } else { 7 },
+                id: std::mem::MaybeUninit::new(if name == "Tilt Neon" { 42 } else { 7 }),
             }
         }
         let mut family = [0; 24];
@@ -2577,7 +3055,7 @@ mod tests {
         let system = (&raw const calls).cast();
         // SAFETY: the test callback borrows these local values only during resolution.
         let result = unsafe { resolve_candidates(resolve, system, &font, &["Missing", "Tilt Neon", "gg sans"]) };
-        assert_eq!(result, Some(FontResult { tag: 1, id: 42 }));
+        assert_eq!(result.and_then(FontResult::font_id), Some(42));
         assert_eq!(calls.get(), 3);
         assert_eq!(font.family, family);
         assert_eq!(size_of::<FontResult>(), 16);

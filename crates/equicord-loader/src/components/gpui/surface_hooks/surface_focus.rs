@@ -52,6 +52,8 @@ unsafe extern "C-unwind" fn draw_window(window: usize, app: usize) -> usize {
     // SAFETY: Hook::install publishes the original before redirecting callers.
     let original: unsafe extern "C-unwind" fn(usize, usize) -> usize =
         unsafe { std::mem::transmute(DRAW.load(Ordering::Acquire)) };
+    // Advance the font generation before Window checks cached runs or reuses a view.
+    let _ = std::panic::catch_unwind(crate::patches::font_loader::flush_pending_fonts);
     let collects_focus = super::surface_refs::begin_focus(window);
     let collects_targets = super::surface_targets::cache_available() && super::surface_refs::begin_target_frame(window);
     // SAFETY: Native sidebar setters run inside this Window and App draw borrow.
