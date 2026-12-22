@@ -1,5 +1,6 @@
 mod engine;
 mod prelude_bytecode;
+mod storage;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};

@@ -40,6 +40,7 @@ definePlugin({
         current: true,
         self: settings.store.amITyping,
         avatars: settings.store.showAvatars,
+        roleColors: settings.store.showRoleColors,
         names: settings.store.alternativeFormatting,
     })),
 });

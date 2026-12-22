@@ -1,6 +1,7 @@
 import { pickJson, saveJson } from "@api/Files";
 import { updateMessage } from "@api/MessageUpdater";
 import { showNotification } from "@api/Notifications";
+import { isPluginEnabled } from "@api/PluginManager";
 import { RestAPI } from "@api/RestAPI";
 import { definePluginSettings } from "@api/Settings";
 import * as Storage from "@api/Storage";
@@ -41,6 +42,7 @@ type LoggedEntry = {
     author: string;
     content: string;
     kind: "deleted" | "edited";
+    editOffset?: number;
     ghostPing?: boolean;
     attachments?: LoggedAttachment[];
     hasEmbeds?: boolean;
@@ -108,22 +110,72 @@ function listLabel(listType: "blacklistedIds" | "whitelistedIds", idType: "User"
     return parseIdSet(settings.store[listType]).has(id) ? `Remove ${idType} From ${list}` : `${list} ${idType}`;
 }
 
+const pendingEdits: LoggedEntry[] = [];
+let editTimer: ReturnType<typeof setTimeout> | undefined;
+let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
+const rows = new Map<string, LoggedEntry>();
+
+function clearRow(entry: Pick<LoggedEntry, "id" | "channelId" | "kind">): void {
+    rows.delete(entry.id);
+    updateMessage(entry.channelId, entry.id, {
+        __equicordClearMessageLogger: true,
+        ...(entry.kind === "deleted" ? { __equicordHidden: true } : {}),
+    });
+}
+
+function syncRows(logs: LoggedEntry[], changed: LoggedEntry[]): void {
+    if (isPluginEnabled("MessageLogger")) {
+        rows.clear();
+        return;
+    }
+    const retained = new Set(logs);
+    for (const row of rows.values()) {
+        if (!retained.has(row)) clearRow(row);
+    }
+    const latest = new Map(changed.map(entry => [entry.id, entry]));
+    for (const entry of latest.values()) {
+        if (!retained.has(entry)) {
+            if (entry.kind === "deleted") clearRow(entry);
+            continue;
+        }
+        if (!/^\d+$/.test(entry.id)) continue;
+        const deleted = entry.kind === "deleted";
+        const text = entry.content.slice(0, entry.editOffset);
+        updateMessage(entry.channelId, entry.id, {
+            __equicordMessageLogger: {
+                deleted, deleteStyle: "overlay", hasHistory: true,
+                editLines: deleted ? [] : [{ segments: [{ type: "unchanged", text }], suffix: "(edited)" }],
+            },
+        });
+        rows.set(entry.id, entry);
+        if (rows.size > 2000) {
+            const oldest = rows.values().next().value;
+            if (oldest) clearRow(oldest);
+        }
+    }
+}
+
 function getLogs(): LoggedEntry[] {
+    flushLogs();
+    return storedLogs();
+}
+
+function storedLogs(): LoggedEntry[] {
     const arr = Storage.get<LoggedEntry[]>(LOGS_KEY, []);
     return Array.isArray(arr) ? arr : [];
 }
 
-function saveLogs(logs: LoggedEntry[]): void {
+function saveLogs(logs: LoggedEntry[], changed: LoggedEntry[] = [], force = true): void {
     const limit = Number(settings.store.messageLimit) || 0;
     let next = logs;
 
     const cleanupMins = Number(settings.store.timeBasedCleanupMinutes) || 0;
     if (cleanupMins > 0) {
         const cutoff = Date.now() - cleanupMins * 60_000;
-        const activeCh = getActiveChannelId();
+        const preserved = settings.store.preserveCurrentChannel ? getActiveChannelId() : null;
         next = next.filter(e =>
             !e.guildId
-            || (settings.store.preserveCurrentChannel && activeCh && e.channelId === activeCh)
+            || e.channelId === preserved
             || e.at >= cutoff,
         );
     }
@@ -131,7 +183,30 @@ function saveLogs(logs: LoggedEntry[]): void {
     if (limit > 0 && next.length > limit) {
         next = next.slice(-limit);
     }
+    if (!force && next.length === logs.length) return;
     Storage.set(LOGS_KEY, next as unknown as Equicord.Json);
+    syncRows(next, changed);
+}
+
+function refreshRetention(): void {
+    if (cleanupTimer !== undefined) clearTimeout(cleanupTimer);
+    cleanupTimer = undefined;
+    saveLogs(getLogs(), [], false);
+    if (Number(settings.store.timeBasedCleanupMinutes) > 0) cleanupTimer = setTimeout(refreshRetention, 60_000);
+}
+
+function clearLogs(): void {
+    if (editTimer !== undefined) clearTimeout(editTimer);
+    if (deleteTimer !== undefined) clearTimeout(deleteTimer);
+    editTimer = deleteTimer = undefined;
+    pendingEdits.length = 0;
+    for (const [id, { keep, message }] of pendingDeletes) {
+        if (keep) clearRow({ id, channelId: message.channelId, kind: "deleted" });
+    }
+    pendingDeletes.clear();
+    recentCache.clear();
+    loggedDeletedIds.clear();
+    saveLogs([]);
 }
 
 function filterAllowedAttachments(attachments: LoggedAttachment[]): LoggedAttachment[] {
@@ -175,6 +250,7 @@ function extractCachedFromRaw(data: Record<string, any>): CachedMsg {
 }
 
 function removePermanentLog(messageId: string): number {
+    pendingDeletes.delete(messageId);
     const logs = getLogs();
     const next = logs.filter(e => e.id !== messageId);
     const removed = logs.length - next.length;
@@ -185,9 +261,9 @@ function removePermanentLog(messageId: string): number {
 
 function appendLog(entry: LoggedEntry): void {
     if (!settings.store.saveMessages) return;
-    const logs = getLogs();
-    logs.push(entry);
-    saveLogs(logs);
+    pendingEdits.push(entry);
+    if (pendingEdits.length >= 256) flushLogs();
+    else editTimer ??= setTimeout(flushLogs, 50);
 }
 
 function doesMentionMe(data: Record<string, any>): boolean {
@@ -211,9 +287,7 @@ function shouldIgnore(msg: CachedMsg, isGhostPing: boolean): boolean {
     const ch = ChannelStore.getChannel(msg.channelId);
     const guildId = msg.guildId ?? (typeof ch?.guild_id === "string" ? ch.guild_id : undefined);
     const isDM = ch?.type === 1 || ch?.type === 3 || guildId === undefined;
-    if (settings.store.alwaysLogDirectMessages && isDM && !parseIdSet(settings.store.blacklistedIds).has(msg.authorId ?? "")) {
-        return false;
-    }
+    const alwaysLogDM = settings.store.alwaysLogDirectMessages && isDM;
 
     const whitelisted = parseIdSet(settings.store.whitelistedIds);
     const blacklisted = parseIdSet(settings.store.blacklistedIds);
@@ -227,24 +301,15 @@ function shouldIgnore(msg: CachedMsg, isGhostPing: boolean): boolean {
 
     if (settings.store.ignoreBots && msg.bot && !isAuthorW) return true;
     if (settings.store.ignoreWebhooks && msg.webhookId && !isAuthorW) return true;
-    if (isGhostPing) return false;
+    if (isAuthorB || isChannelB || isGuildB) return true;
+    if (isGhostPing || alwaysLogDM) return false;
 
-    if (isAuthorW) return false;
-    if (isAuthorB) return true;
-    if (isChannelW) return false;
-    if (isChannelB) return true;
+    if (isAuthorW || isChannelW) return false;
     const activeCh = getActiveChannelId();
     if (settings.store.alwaysLogCurrentChannel && activeCh && msg.channelId === activeCh) {
         return false;
     }
-    if (isGuildW) return false;
-    if (isGuildB) return true;
-
-    if (!settings.store.cacheMessagesFromServers && guildId != null && !isGuildW) {
-        return true;
-    }
-
-    return false;
+    return !settings.store.cacheMessagesFromServers && guildId != null && !isGuildW;
 }
 
 const VALID_QUERY_KEYS = new Set([
@@ -389,7 +454,7 @@ function openLogsModal(filterOrQuery?: string | { channelId?: string; userId?: s
         initialQuery = parts.join(" ");
     }
 
-    let currentTab: LogTab = "Deleted";
+    let currentTab: LogTab = initialQuery.startsWith("message:") ? "Edited" : "Deleted";
     let query = initialQuery;
     let sortNewest = Boolean(settings.store.sortNewest);
     let numDisplayed = Math.max(Number(settings.store.messagesToDisplayAtOnceInLogs) || 100, 1);
@@ -452,7 +517,7 @@ function openLogsModal(filterOrQuery?: string | { channelId?: string; userId?: s
                 const contentNodes: Equicord.UiNode[] = [];
 
                 if (entry.kind === "edited" && entry.content.includes(" -> ")) {
-                    const idx = entry.content.indexOf(" -> ");
+                    const idx = entry.editOffset ?? entry.content.indexOf(" -> ");
                     const before = entry.content.slice(0, idx);
                     const after = entry.content.slice(idx + 4);
                     if (before) {
@@ -646,9 +711,7 @@ function openLogsModal(filterOrQuery?: string | { channelId?: string; userId?: s
                 return;
             }
             if (action === "clear-all") {
-                Storage.set(LOGS_KEY, []);
-                recentCache.clear();
-                loggedDeletedIds.clear();
+                clearLogs();
                 showToast?.("Cleared all message logs.", "success");
                 modal.update(buildView());
             }
@@ -811,6 +874,7 @@ const settings = definePluginSettings({
         description: "The message content to replace the message with when using the hide message from message loggers feature.",
     },
     messageLimit: {
+        onChange: () => refreshRetention(),
         default: 200,
         type: OptionType.NUMBER,
         description: "Maximum number of messages to save. Older messages are deleted when the limit is reached. 0 means there is no limit",
@@ -841,11 +905,13 @@ const settings = definePluginSettings({
         description: "Maximum number of messages to store in the cache. Older messages are deleted when the limit is reached. This helps reduce memory usage and improve performance. 0 means there is no limit",
     },
     timeBasedCleanupMinutes: {
+        onChange: () => refreshRetention(),
         default: 0,
         type: OptionType.NUMBER,
         description: "Automatically remove messages from servers that are older than this many minutes. Set to 0 to disable time-based cleanup.",
     },
     preserveCurrentChannel: {
+        onChange: () => refreshRetention(),
         default: true,
         type: OptionType.BOOLEAN,
         description: "When enabled, messages in your currently selected channel are not affected by time-based cleanup.",
@@ -933,9 +999,7 @@ const settings = definePluginSettings({
                     body: `Are you sure you want to permanently clear all ${getLogs().length} logged message(s)?`,
                     confirmText: "Clear Logs",
                     onConfirm() {
-                        Storage.set(LOGS_KEY, []);
-                        recentCache.clear();
-                        loggedDeletedIds.clear();
+                        clearLogs();
                         showToast?.("Cleared MessageLoggerEnhanced logs.", "success");
                     },
                 });
@@ -944,35 +1008,64 @@ const settings = definePluginSettings({
     },
 });
 
-const pendingDeletes = new Map<string, CachedMsg>();
+const pendingDeletes = new Map<string, { message: CachedMsg; keep: boolean }>();
 let deleteTimer: ReturnType<typeof setTimeout> | undefined;
 
-function captureDelete(id: string, channelId?: string): void {
-    if (loggedDeletedIds.has(id) || pendingDeletes.has(id) || pendingDeletes.size >= 4000) return;
-    let prev = recentCache.get(id);
-    if (!prev && channelId) {
-        const fromStore = MessageStore.getMessage(channelId, id);
-        if (fromStore) prev = extractCachedFromRaw(fromStore);
-    }
-    if (!prev) return;
-    pendingDeletes.set(id, { ...prev });
-    // Local deletes and events consumed by another plugin can have no after callback.
-    deleteTimer ??= setTimeout(flushDeletes, 0);
+function cacheMessage(id: string, message: CachedMsg): void {
+    if (!message.channelId || (message.flags & EPHEMERAL)) return;
+    recentCache.set(id, message);
+    const limit = Number(settings.store.cacheLimit);
+    while (limit >= 1 && recentCache.size > limit) recentCache.delete(recentCache.keys().next().value!);
 }
 
-function flushDeletes(): void {
+function captureDelete(id: string, channelId?: string, before = false): boolean {
+    if (!channelId || !id || pendingDeletes.size >= 4000) return false;
+    const pending = pendingDeletes.get(id);
+    if (pending) return pending.keep && pending.message.channelId === channelId;
+    if (loggedDeletedIds.has(id)) return rows.get(id)?.kind === "deleted" && rows.get(id)?.channelId === channelId;
+    const standalone = before && !isPluginEnabled("MessageLogger") && settings.store.saveMessages;
+    const cached = recentCache.get(id);
+    const fromStore = standalone || !cached ? MessageStore.getMessage(channelId, id) : undefined;
+    const prev = fromStore ? extractCachedFromRaw(fromStore) : cached;
+    if (!prev || prev.channelId !== channelId || shouldIgnore(prev, prev.mentionsMe)) return false;
+    recentCache.delete(id);
+    const keep = Boolean(standalone && fromStore);
+    pendingDeletes.set(id, { message: prev, keep });
+    deleteTimer ??= setTimeout(flushLogs, 0);
+    return keep;
+}
+
+function flushLogs(reconnecting = false): void {
+    if (editTimer !== undefined) clearTimeout(editTimer);
     if (deleteTimer !== undefined) clearTimeout(deleteTimer);
-    deleteTimer = undefined;
-    if (!pendingDeletes.size) return;
-    const entries: LoggedEntry[] = [];
-    for (const [id, prev] of pendingDeletes) {
+    editTimer = deleteTimer = undefined;
+    if (!pendingDeletes.size && !pendingEdits.length) return;
+    const entries = pendingEdits.splice(0);
+    const kept = reconnecting ? [] : entries.slice();
+    for (const [id, { message, keep }] of pendingDeletes) {
         pendingDeletes.delete(id);
-        if (!shouldIgnore(prev, prev.mentionsMe)) recordDelete(id, prev, entries);
+        const entry = recordDelete(id, message);
+        entries.push(entry);
+        if (keep && !reconnecting) kept.push(entry);
     }
-    if (entries.length && settings.store.saveMessages) saveLogs(getLogs().concat(entries));
+    if (settings.store.saveMessages) {
+        saveLogs(storedLogs().concat(entries), kept);
+    } else {
+        for (const row of kept) if (row.kind === "deleted") clearRow(row);
+    }
 }
 
-function recordDelete(id: string, prev: CachedMsg, entries: LoggedEntry[]): void {
+function resetSession(reconnecting = false): void {
+    // READY has already dropped native overrides for the previous session.
+    if (reconnecting) rows.clear();
+    flushLogs(reconnecting);
+    for (const row of rows.values()) clearRow(row);
+    recentCache.clear();
+    loggedDeletedIds.clear();
+    currentChannelId = null;
+}
+
+function recordDelete(id: string, prev: CachedMsg): LoggedEntry {
     loggedDeletedIds.add(id);
     if (loggedDeletedIds.size > 4000) {
         const oldest = loggedDeletedIds.values().next().value;
@@ -980,7 +1073,10 @@ function recordDelete(id: string, prev: CachedMsg, entries: LoggedEntry[]): void
     }
 
     const savedAttachments = filterAllowedAttachments(prev.attachments);
-    entries.push({
+    if (prev.mentionsMe) {
+        showNotification({ title: "Ghost Ping Detected", body: "A message mentioning you was deleted.", noPersist: true });
+    }
+    return {
         id,
         channelId: prev.channelId,
         guildId: prev.guildId,
@@ -992,14 +1088,7 @@ function recordDelete(id: string, prev: CachedMsg, entries: LoggedEntry[]): void
         ...(savedAttachments.length ? { attachments: savedAttachments } : {}),
         ...(prev.hasEmbeds ? { hasEmbeds: true } : {}),
         at: Date.now(),
-    });
-
-    if (prev.mentionsMe) {
-        showNotification({
-            title: "Ghost Ping Detected",
-            body: `${prev.author} deleted a message mentioning you: ${prev.content || "(empty)"}`,
-        });
-    }
+    };
 }
 
 function buildSubmenu(scopes: readonly ("server" | "channel" | "user")[], includeMessageActions = false, context?: Equicord.ContextMenuContext): Equicord.ContextMenuChildItem[] {
@@ -1125,17 +1214,16 @@ function buildSubmenu(scopes: readonly ("server" | "channel" | "user")[], includ
                 id: "mle-remove-message",
                 label: "Remove Message (Permanent)",
                 danger: true,
-                requires: "message-deleted",
+                requires: "message-history",
                 onClick(event) {
                     if (!event.messageId) return;
                     const mid = String(event.messageId);
-                    const loggedEntry = getLogs().find(e => e.id === mid);
+                    const loggedEntry = getLogs().find(e => e.id === mid && e.kind === "deleted");
                     const cid = event.channelId ? String(event.channelId) : loggedEntry?.channelId;
                     const removed = removePermanentLog(mid);
-                    loggedDeletedIds.delete(mid);
                     if (cid) {
                         updateMessage(cid, mid, {
-                            __equicordHidden: true,
+                            ...(loggedEntry?.kind === "deleted" ? { __equicordHidden: true } : {}),
                             __equicordClearMessageLogger: true,
                         });
                     }
@@ -1228,16 +1316,20 @@ definePlugin({
 
     start() {
         if (settings.store.clearLogsOnRestart && !didClearOnStartup) {
-            Storage.set(LOGS_KEY, []);
+            clearLogs();
             didClearOnStartup = true;
         }
+        refreshRetention();
+    },
+
+    onReady() {
+        resetSession(true);
     },
 
     stop() {
-        flushDeletes();
-        recentCache.clear();
-        loggedDeletedIds.clear();
-        currentChannelId = null;
+        resetSession();
+        if (cleanupTimer !== undefined) clearTimeout(cleanupTimer);
+        cleanupTimer = undefined;
     },
 
     onBeforeRestRequest(req) {
@@ -1251,35 +1343,29 @@ definePlugin({
             const id = data?.id ? String(data.id) : "";
             if (!id || recentCache.has(id) || typeof data?.channel_id !== "string") return;
             const fromStore = MessageStore.getMessage(data.channel_id, id);
-            if (fromStore) {
-                recentCache.set(id, extractCachedFromRaw(fromStore));
-                const maxCache = Number(settings.store.cacheLimit) || 0;
-                if (maxCache > 0 && recentCache.size > maxCache) {
-                    const firstKey = recentCache.keys().next().value;
-                    if (firstKey) recentCache.delete(firstKey);
-                }
-            }
+            if (fromStore) cacheMessage(id, extractCachedFromRaw(fromStore));
         },
         MESSAGE_DELETE(data: Record<string, any>) {
             const id = data?.id ? String(data.id) : "";
             const channelId = typeof data?.channel_id === "string" ? data.channel_id : undefined;
-            if (id) captureDelete(id, channelId);
-            // Never drop here; base MessageLogger owns drop vs pass.
+            if (captureDelete(id, channelId, true)) return false;
         },
         "equicord:local-message-delete"(data: { id?: string; channelId?: string }) {
-            if (typeof data?.id === "string") {
-                captureDelete(data.id, data.channelId);
-            }
+            if (typeof data?.id === "string" && captureDelete(data.id, data.channelId, true)) return false;
         },
         MESSAGE_DELETE_BULK(data: { ids?: string[]; channel_id?: string }) {
-            if (!Array.isArray(data?.ids)) return;
-            for (const id of data.ids) {
-                if (typeof id === "string") captureDelete(id, data.channel_id);
-            }
+            if (!Array.isArray(data?.ids) || data.ids.length > 100) return;
+            const remaining = data.ids.filter(id => typeof id !== "string" || !captureDelete(id, data.channel_id, true));
+            if (remaining.length === data.ids.length) return;
+            return remaining.length ? { ...data, ids: remaining } : false;
         },
     },
 
     gateway: {
+        "equicord:extension-click"(event: { slot?: string; messageId?: string }) {
+            if (event.slot === "message_edit_history" && event.messageId && rows.has(event.messageId)
+                && !isPluginEnabled("MessageLogger")) openLogsModal(`message:${event.messageId}`);
+        },
         MESSAGE_CREATE(data: Record<string, any>) {
             const id = data?.id ? String(data.id) : "";
             if (!id) return;
@@ -1302,33 +1388,24 @@ definePlugin({
             if (settings.store.ignoreBots && data?.author?.bot && !isAuthorWhitelisted) return;
             if (settings.store.ignoreWebhooks && data?.webhook_id && !isAuthorWhitelisted) return;
 
-            recentCache.set(id, extractCachedFromRaw(data));
-
-            const maxCache = Number(settings.store.cacheLimit) || 0;
-            if (maxCache > 0 && recentCache.size > maxCache) {
-                const firstKey = recentCache.keys().next().value;
-                if (firstKey) recentCache.delete(firstKey);
-            }
+            cacheMessage(id, extractCachedFromRaw(data));
         },
         MESSAGE_UPDATE(data: Record<string, any>) {
-            const id = data?.id ? String(data.id) : "";
-            let prev = id ? recentCache.get(id) : undefined;
-            if (!prev && id && typeof data?.channel_id === "string") {
-                const fromStore = MessageStore.getMessage(data.channel_id, id);
-                if (fromStore) {
-                    prev = extractCachedFromRaw(fromStore);
-                    recentCache.set(id, prev);
-                }
+            const id = typeof data?.id === "string" ? data.id : "";
+            const prev = recentCache.get(id);
+            if (!prev || prev.channelId !== data.channel_id) return;
+            const previous = prev.content;
+            if (typeof data.flags === "number") prev.flags = data.flags;
+            if (prev.flags & EPHEMERAL) {
+                recentCache.delete(id);
+                return;
             }
-            if (!prev || typeof data?.content !== "string" || data.content === prev.content) return;
+            if (Array.isArray(data.attachments)) prev.attachments = extractCachedFromRaw(data).attachments;
+            if (Array.isArray(data.embeds)) prev.hasEmbeds = data.embeds.length > 0;
+            if (typeof data.content !== "string" || data.content === previous) return;
+            prev.content = data.content;
+            prev.mentionsMe = doesMentionMe({ ...data, author: { id: prev.authorId } });
             if (shouldIgnore(prev, prev.mentionsMe)) return;
-
-            // Strip inline diff prefix appended by base MessageLogger so edit logs store clean before/after text.
-            const cleanNew = data.content
-                .split("\n")
-                .filter((line: string) => !(line.startsWith("-# ") && line.endsWith(" (edited)")))
-                .join("\n") || data.content;
-            if (cleanNew === prev.content) return;
 
             appendLog({
                 id,
@@ -1336,25 +1413,25 @@ definePlugin({
                 guildId: prev.guildId,
                 authorId: prev.authorId,
                 author: prev.author,
-                content: `${prev.content} -> ${cleanNew}`,
+                content: `${previous} -> ${prev.content}`,
+                editOffset: previous.length,
                 kind: "edited",
                 ...(prev.hasEmbeds ? { hasEmbeds: true } : {}),
                 at: Date.now(),
             });
-            prev.content = cleanNew;
         },
         MESSAGE_DELETE(data: Record<string, any>) {
             const id = data?.id ? String(data.id) : "";
             const channelId = typeof data?.channel_id === "string" ? data.channel_id : undefined;
             if (id) captureDelete(id, channelId);
-            flushDeletes();
+            flushLogs();
         },
         MESSAGE_DELETE_BULK(data: { ids?: string[]; channel_id?: string }) {
-            if (!Array.isArray(data?.ids)) return;
+            if (!Array.isArray(data?.ids) || data.ids.length > 100) return;
             for (const id of data.ids) {
                 if (typeof id === "string") captureDelete(id, data.channel_id);
             }
-            flushDeletes();
+            flushLogs();
         },
     },
 });

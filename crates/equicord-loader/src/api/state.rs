@@ -1039,6 +1039,9 @@ pub fn ingest(event: &str, data_json: &str) {
         let mut channels = HYDRATED_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
         PENDING_HYDRATE.store(0, Ordering::Relaxed);
         SESSION.fetch_add(1, Ordering::Release);
+        if let Ok(mut overrides) = MESSAGE_OVERRIDES.write() {
+            *overrides = None;
+        }
         channels.take();
         #[cfg(not(test))]
         HYDRATED_GUILDS.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1746,6 +1749,24 @@ pub fn patch_message(channel_id: &str, message_id: &str, patch: &Value) -> bool 
     let mut updated = false;
     let mut refresh_after_delivery = false;
     let message_number = message_id.parse::<u64>().ok();
+    // Logger decorations never change the cached Discord message. Avoid
+    // parsing and serializing its content or queueing a native update.
+    if !fields.is_empty()
+        && fields.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "__equicordMessageLogger" | "__equicordClearMessageLogger" | "__equicordHidden"
+            )
+        })
+        && let Some(mid) = message_number.filter(|id| *id != 0)
+    {
+        if !apply_rendered_message_patch(mid, patch, false, false) {
+            return false;
+        }
+        crate::plugin_api::message_accessories::invalidate(channel_id, message_id);
+        crate::plugin_api::message_decorations::request_redraw();
+        return true;
+    }
     let rendered = channel_id
         .parse()
         .ok()

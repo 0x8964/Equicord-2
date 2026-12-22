@@ -235,67 +235,88 @@ pub fn install(image: &Image) -> Vec<String> {
 
 #[cfg(target_arch = "x86_64")]
 pub fn install(image: &Image) -> Vec<String> {
-    let mut lines = Vec::new();
-
-    match locate_never_pause_previews_x86(image) {
-        // SAFETY: both targets start the functions that log their visibility strings, and each detour
-        // forwards every argument its target reads.
-        Ok((calls, policy)) => match unsafe {
-            Hook::install_all(&[
-                (
-                    calls,
-                    calls_visibility_update_detour as *const () as usize,
-                    &CALLS_VIS_TRAMP,
-                ),
-                (
-                    policy,
-                    video_policy_set_app_visible_detour as *const () as usize,
-                    &VIDEO_POLICY_VIS_TRAMP,
-                ),
-            ])
-        } {
-            Ok(()) => lines.push(format!(
-                "NeverPausePreviews: hooked calls visibility at {:#x} and video policy at {:#x}",
-                calls - image.base,
-                policy - image.base
-            )),
-            Err((idx, e)) => lines.push(format!("NeverPausePreviews: hook {idx} failed: {e}")),
-        },
-        Err(e) => lines.push(format!("NeverPausePreviews: {e}")),
+    let targets = match locate_never_pause_previews(image) {
+        Ok(targets) => targets,
+        Err(error) => return vec![format!("NeverPausePreviews: {error}")],
+    };
+    let (Some(calls), Some(policy)) = (targets.calls_visibility_update, targets.video_policy_set_app_visible) else {
+        return vec!["NeverPausePreviews: calls visibility or video policy unavailable".to_owned()];
+    };
+    let app = targets.set_app_visible;
+    let window = targets.set_window_visible;
+    // SAFETY: all four entries passed their argument checks. Attach runs before Phoenix starts.
+    let result = unsafe {
+        Hook::install_all(&[
+            (
+                calls,
+                calls_visibility_update_detour as *const () as usize,
+                &CALLS_VIS_TRAMP,
+            ),
+            (
+                policy,
+                video_policy_set_app_visible_detour as *const () as usize,
+                &VIDEO_POLICY_VIS_TRAMP,
+            ),
+            (app, app_visible_detour as *const () as usize, &APP_VISIBLE_TRAMP),
+            (window, video_visible_detour as *const () as usize, &VIDEO_VISIBLE_TRAMP),
+        ])
+    };
+    match result {
+        Ok(()) => vec![format!(
+            "NeverPausePreviews: hooked calls at {:#x}, policy at {:#x}, app at {:#x}, window at {:#x}",
+            calls - image.base,
+            policy - image.base,
+            app - image.base,
+            window - image.base
+        )],
+        Err((index, error)) => vec![format!("NeverPausePreviews: hook {index} failed: {error}")],
     }
-
-    match locate_never_pause_previews(image) {
-        // SAFETY: both targets take (self, visible) and the detours forward both.
-        Ok(t) => match unsafe {
-            Hook::install_all(&[
-                (
-                    t.set_app_visible,
-                    app_visible_detour as *const () as usize,
-                    &APP_VISIBLE_TRAMP,
-                ),
-                (
-                    t.set_window_visible,
-                    video_visible_detour as *const () as usize,
-                    &VIDEO_VISIBLE_TRAMP,
-                ),
-            ])
-        } {
-            Ok(()) => lines.push(format!(
-                "NeverPausePreviews: hooked set_app_visible at {:#x} and set_window_visible at {:#x}",
-                t.set_app_visible - image.base,
-                t.set_window_visible - image.base
-            )),
-            Err((idx, e)) => lines.push(format!("NeverPausePreviews: hook {idx} failed: {e}")),
-        },
-        Err(e) => lines.push(format!("NeverPausePreviews: {e}")),
-    }
-
-    lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabling_restores_original_visibility_counts_timestamps_and_return_value() {
+        static OBSERVED: AtomicUsize = AtomicUsize::new(0);
+        extern "C-unwind" fn visible(_: *const c_void, value: u8) {
+            OBSERVED.store(value.into(), Ordering::Relaxed);
+        }
+        extern "C-unwind" fn calls(_: *mut c_void, count: usize) {
+            OBSERVED.store(count, Ordering::Relaxed);
+        }
+        extern "C-unwind" fn policy(_: *mut c_void, value: u8, a: u64, b: u64) -> u8 {
+            assert_eq!((a, b), (321, 456));
+            value + 7
+        }
+        let _home = settings_model::tests::Home::new("visibility-pass");
+        let slots = [
+            (&APP_VISIBLE_TRAMP, visible as *const () as usize),
+            (&VIDEO_VISIBLE_TRAMP, visible as *const () as usize),
+            (&CALLS_VIS_TRAMP, calls as *const () as usize),
+            (&VIDEO_POLICY_VIS_TRAMP, policy as *const () as usize),
+        ];
+        let original = slots.map(|(slot, address)| slot.swap(address, Ordering::AcqRel));
+        for enabled in [false, true, false] {
+            settings_model::set("plugins.NeverPausePreviews.enabled", enabled);
+            let expected = usize::from(enabled);
+            for detour in [app_visible_detour, video_visible_detour] {
+                OBSERVED.store(99, Ordering::Relaxed);
+                detour(std::ptr::null(), 0);
+                assert_eq!(OBSERVED.load(Ordering::Relaxed), expected);
+            }
+            calls_visibility_update_detour(std::ptr::null_mut(), 4);
+            assert_eq!(OBSERVED.load(Ordering::Relaxed), 4);
+            calls_visibility_update_detour(std::ptr::null_mut(), 0);
+            assert_eq!(OBSERVED.load(Ordering::Relaxed), expected);
+            let result = video_policy_set_app_visible_detour(std::ptr::null_mut(), 0, 321, 456);
+            assert_eq!(result, 7 + u8::from(enabled));
+        }
+        for ((slot, _), address) in slots.into_iter().zip(original) {
+            slot.store(address, Ordering::Release);
+        }
+    }
 
     #[test]
     fn locates_the_sites() {

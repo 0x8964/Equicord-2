@@ -317,6 +317,10 @@ unsafe fn draw_window_inner(platform: usize, hwnd: Hwnd, force: bool) -> Option<
 unsafe extern "C-unwind" fn request_layout(drawable: *mut u8, window: usize, app: usize) -> usize {
     // SAFETY: the verified Drawable vtable points directly to this Win64 layout method.
     let original = unsafe { REQUEST_LAYOUT.original() };
+    if !crate::plugin_api::surface_classes::active() {
+        // SAFETY: forward the validated arguments without accessing the drawable.
+        return unsafe { original(drawable, window, app) };
+    }
     let identity = SURFACE_STYLE
         .get()
         .and_then(|sites| sites.request_layout)
@@ -413,6 +417,10 @@ unsafe fn placement_fill(sites: &locate::StyleSites, window: usize, identity: us
 }
 
 unsafe extern "C-unwind" fn paint_drawable(drawable: *mut u8, window: usize, app: usize) {
+    if !crate::plugin_api::surface_classes::active() {
+        // SAFETY: forward the live arguments without changing the native paint scope.
+        return unsafe { PAINT_ELEMENT.original()(drawable, window, app) };
+    }
     let _paint = SURFACE_STYLE.get().and_then(|sites| {
         let (_, field) = sites.request_layout?;
         if drawable.is_null() || window == 0 {
@@ -445,6 +453,10 @@ unsafe extern "C-unwind" fn paint_drawable(drawable: *mut u8, window: usize, app
 }
 
 unsafe extern "C-unwind" fn translate_prepaint(drawable: *mut u8, window: usize, app: usize) {
+    if !crate::plugin_api::surface_classes::active() {
+        // SAFETY: forward the live arguments without changing offsets or fills.
+        return unsafe { TRANSLATE_PREPAINT.original()(drawable, window, app) };
+    }
     let _scopes = SURFACE_STYLE.get().and_then(|sites| {
         let (_, field, stack) = sites.translation.as_ref().ok()?;
         let ancestry = (surface_css::needs_ancestry() && !drawable.is_null())

@@ -648,7 +648,11 @@ function getChannelMeta(channelId: string): ChannelMeta {
 function putCached(msg: CachedMessage): void {
     if (!cache.has(msg.id) && cache.size >= MAX_CACHE) {
         const oldest = cache.keys().next().value;
-        if (oldest !== undefined) cache.delete(oldest);
+        if (oldest !== undefined) {
+            const evicted = cache.get(oldest);
+            if (evicted && doesHaveHistory(evicted)) clearMessageHistory(evicted);
+            cache.delete(oldest);
+        }
     }
     cache.set(msg.id, msg);
 }
@@ -662,10 +666,11 @@ function parseTimestampMs(raw: unknown): number {
     return Date.now();
 }
 
-function getOrHydrateCached(channelId: string, messageId: string, guildId?: string): CachedMessage {
+function getOrHydrateCached(channelId: string, messageId: string, guildId?: string): CachedMessage | undefined {
     const existing = cache.get(messageId);
-    if (existing) return existing;
+    if (existing) return existing.channelId === channelId ? existing : undefined;
     const fromStore = MessageStore.getMessage(channelId, messageId);
+    if (!fromStore) return;
     const ts = parseTimestampMs(fromStore?.timestamp);
     const firstEditTs = fromStore?.edited_timestamp ? parseTimestampMs(fromStore.edited_timestamp) : ts;
     const entry: CachedMessage = {
@@ -744,8 +749,9 @@ function buildStructuredEditLines(entry: CachedMessage): StructuredEditLine[] {
         return lines;
     }
 
-    return entry.history.map((edit, idx) => {
-        const nextContent = idx === entry.history.length - 1 ? entry.content : entry.history[idx + 1].content;
+    const visible = entry.history.slice(-16);
+    return visible.map((edit, idx) => {
+        const nextContent = visible[idx + 1]?.content ?? entry.content;
         if (diffActive && edit.content !== nextContent) {
             return {
                 segments: createMessageDiff(edit.content, nextContent),
@@ -923,6 +929,7 @@ function openHistoryModal(entry: CachedMessage): void {
 
 function handleMessageDelete(channelId: string, messageId: string, guildId?: string): boolean {
     const prev = getOrHydrateCached(channelId, messageId, guildId);
+    if (!prev) return false;
     if (!shouldIgnore(prev, false)) {
         prev.deleted = true;
         for (const a of prev.attachments) {
@@ -1139,6 +1146,12 @@ definePlugin({
 
     gateway: {
         READY(data: { user?: { id?: string }; guilds?: Record<string, any>[]; merged_members?: any[][] }) {
+            cache.clear();
+            nonces.clear();
+            channels.clear();
+            selfRolesByGuild.clear();
+            disabledDiffMessages.clear();
+            selfId = null;
             if (typeof data?.user?.id === "string") selfId = data.user.id;
             if (Array.isArray(data?.guilds)) {
                 const mergedMembers = Array.isArray(data.merged_members) ? data.merged_members : [];
@@ -1226,16 +1239,12 @@ definePlugin({
 
         MESSAGE_UPDATE(data: Record<string, any>) {
             if (!data || typeof data.id !== "string") return;
-            let prev = cache.get(data.id);
-            if (!prev && typeof data.channel_id === "string") {
-                const fromStore = MessageStore.getMessage(data.channel_id, data.id);
-                if (fromStore) {
-                    prev = getOrHydrateCached(data.channel_id, data.id, data.guild_id);
-                }
-            }
+            if (typeof data.channel_id !== "string") return;
+            const prev = getOrHydrateCached(data.channel_id, data.id, data.guild_id);
             if (!prev) return;
-
+            if (typeof data.flags === "number") prev.flags = data.flags;
             const ignore = shouldIgnore(prev, true);
+            if (ignore && typeof data.content === "string") prev.content = data.content;
             let mutated = false;
             let visualChanged = false;
 
@@ -1245,6 +1254,7 @@ definePlugin({
                     prev.firstEditTimestamp = prev.timestamp;
                 }
                 prev.history.push({ content: prev.content, timestamp: ts });
+                if (prev.history.length > 100) prev.history.shift();
                 prev.content = data.content;
                 visualChanged = true;
             }
@@ -1279,6 +1289,7 @@ definePlugin({
         "equicord:local-message-delete"(data: { id?: string; channelId?: string }) {
             if (!data || typeof data.id !== "string" || typeof data.channelId !== "string") return;
             const prev = getOrHydrateCached(data.channelId, data.id);
+            if (!prev) return;
             if (!prev.authorId) {
                 const myId = getSelfId();
                 if (myId && !canManageMessagesInChannel(data.channelId, myId)) {

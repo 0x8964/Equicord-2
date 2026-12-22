@@ -157,7 +157,8 @@ impl ComputedFields {
         let mut fields = Self::from_copies(layout, mapped, enum_byte, text)?;
         fields.font_family = layout
             .font_family
-            .and_then(|field| copied_font_family(image, &code, input, output, field));
+            .and_then(|field| copied_font_family(image, &code, input, output, field))
+            .filter(|&offset| separate_font_slot(offset, fields.background, fields.opacity));
         fields.box_shadow = layout
             .box_shadow
             .and_then(|field| x64_shadows(image, &code, input, output, field));
@@ -937,6 +938,24 @@ fn register_copied_from(code: &[Instruction], before: usize, register: Register,
             )
         })
         .unwrap_or(false)
+}
+
+fn separate_font_slot(family: usize, background: usize, opacity: usize) -> bool {
+    // The solid fill writes a tag and RGBA, opacity writes a tag and f32.
+    let Some(end) = family.checked_add(24) else {
+        return false;
+    };
+    (end <= background || family >= background.saturating_add(24))
+        && (end <= opacity || family >= opacity.saturating_add(8))
+}
+
+#[test]
+fn computed_fonts_cannot_overwrite_the_solid_fill_or_opacity() {
+    assert!(separate_font_slot(24, 0, 48));
+    assert!(!separate_font_slot(23, 0, 48));
+    assert!(!separate_font_slot(25, 0, 48));
+    assert!(!separate_font_slot(55, 0, 48));
+    assert!(!separate_font_slot(usize::MAX, 0, 48));
 }
 
 fn copied_font_family(

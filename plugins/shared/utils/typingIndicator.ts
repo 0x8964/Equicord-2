@@ -1,11 +1,13 @@
 import { addChannelToolbarButton, updateHeaderBarButton } from "@api/HeaderBar";
 import { ChannelStore, RelationshipStore, SelectedChannelStore, UserStore } from "@api/Stores";
+import { roleColors } from "@utils/roleColor";
 
 interface Typist {
     id: string;
     channel: string;
     name: string;
     expires: number;
+    color?: string;
 }
 
 interface Options {
@@ -18,6 +20,7 @@ interface Options {
     avatars: boolean;
     dots?: boolean;
     names?: boolean;
+    roleColors?: boolean;
 }
 
 export function typingIndicator(options: () => Options) {
@@ -56,7 +59,14 @@ export function typingIndicator(options: () => Options) {
         const who = group.length === 1 ? latest.name : config.names && group.length <= 3
             ? group.map(user => user.name).join(", ") : group.length + " people";
         const text = who.slice(0, 42) + (group.length === 1 ? " is" : " are") + " typing" + where + (config.dots ? "..." : "");
-        children.push({ type: "text", text, size: 12, color: "muted" });
+        if (group.length > 1 && group.length <= 3 && config.names && group.some(user => user.color)) {
+            for (const [index, user] of group.entries()) {
+                children.push({ type: "text", text: user.name.slice(0, 14) + (index + 1 < group.length ? "," : ""), size: 12, color: user.color ?? "muted" });
+            }
+            children.push({ type: "text", text: "are typing" + where, size: 12, color: "muted" });
+        } else {
+            children.push({ type: "text", text, size: 12, color: group.length === 1 ? latest.color ?? "muted" : "muted" });
+        }
         const node: Equicord.UiNode = { type: "row", align: "center", gap: 4, children };
         const meta = { node, channelId: config.currentOnly ? latest.channel : undefined };
         const key = JSON.stringify(meta);
@@ -90,7 +100,10 @@ export function typingIndicator(options: () => Options) {
                 const key = channel + ":" + id;
                 users.delete(key);
                 if (users.size >= 64) users.delete(users.keys().next().value!);
-                users.set(key, { id, channel, name, expires: Date.now() + 10000 });
+                const color = config.roleColors && typeof data.guild_id === "string"
+                    ? roleColors(data.guild_id)(id, Array.isArray(data.member?.roles) ? data.member.roles : undefined)
+                    : undefined;
+                users.set(key, { id, channel, name, color, expires: Date.now() + 10000 });
                 render();
             },
             MESSAGE_CREATE(data: Record<string, any>) {

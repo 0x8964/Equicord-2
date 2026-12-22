@@ -145,6 +145,7 @@ impl Rig {
     }
 
     fn storage(&self, name: &str) -> Value {
+        self.engine.finish_storage(name);
         let path = self.home.join("plugins-data").join(format!("{name}.json"));
         std::fs::read_to_string(path)
             .ok()
@@ -2492,7 +2493,11 @@ fn call_timer_and_typing_tweaks_use_the_live_channel_stores() {
     use crate::plugin_api::extensions::{all_entries, clear_active_channel, record_active_channel};
     let mut rig = Rig::new();
     crate::api::state::reset();
-    crate::api::state::ingest("READY", r#"{"user":{"id":"848339671629299742","username":"thororen"}}"#);
+    crate::api::state::ingest(
+        "READY",
+        r#"{"user":{"id":"848339671629299742","username":"thororen"},
+        "guilds":[{"id":"55","roles":[{"id":"81","position":1,"color":255},{"id":"82","position":2,"color":65280}]}]}"#,
+    );
     rig.builtin("CallTimer");
     rig.builtin("TypingTweaks");
     let entry = |name: &str| {
@@ -2507,14 +2512,23 @@ fn call_timer_and_typing_tweaks_use_the_live_channel_stores() {
     );
     rig.after("READY_SUPPLEMENTAL", "unused");
     assert_eq!(entry("CallTimer").unwrap().meta["label"], "00:00");
+    settings_model::set("plugins.CallTimer.showSeconds", true);
+    rig.engine
+        .handle(Task::Setting("plugins.CallTimer.showSeconds".to_owned()));
+    assert_eq!(entry("CallTimer").unwrap().meta["label"].as_str().unwrap().len(), 8);
+    settings_model::remove("plugins.CallTimer.showSeconds");
     record_active_channel(300000000000000001);
     rig.after("TYPING_START", r#"{"channel_id":"300000000000000002","user_id":"1"}"#);
     assert!(entry("TypingTweaks").is_none());
     rig.after(
         "TYPING_START",
-        r#"{"channel_id":"300000000000000001","user_id":"1","member":{"nick":"nobody"}}"#,
+        r#"{"channel_id":"300000000000000001","guild_id":"55","user_id":"1","member":{"nick":"nobody","roles":["82","81"]}}"#,
     );
     assert_eq!(entry("TypingTweaks").unwrap().meta["channelId"], "300000000000000001");
+    assert_eq!(
+        entry("TypingTweaks").unwrap().meta["node"]["children"][1]["color"],
+        "#00ff00"
+    );
     rig.after("READY", "{}");
     assert!(entry("TypingTweaks").is_none());
     clear_active_channel();
@@ -2558,6 +2572,319 @@ fn voice_and_typing_events_add_update_and_remove_toolbar_content() {
     assert!(meta.to_string().contains("nobody is typing"));
     rig.after("MESSAGE_CREATE", r#"{"channel_id":"42","author":{"id":"1"}}"#);
     assert!(entry("TypingIndicator").is_none());
+    crate::api::state::reset();
+}
+
+#[test]
+fn enhanced_logger_drains_the_last_snapshot_on_disable_without_resurrecting_cleared_values() {
+    let mut rig = Rig::new();
+    let plugin = "MessageLoggerEnhanced";
+    settings_model::set("plugins.MessageLoggerEnhanced.enabled", true);
+    rig.load(
+        plugin,
+        r#"
+        equicord.definePlugin({
+            name: "MessageLoggerEnhanced",
+            start() {
+                for (let i = 0; i < 80; i++) equicord.storage.set("value", i);
+                equicord.storage.delete("value");
+            },
+            stop() { equicord.storage.set("closed", true); }
+        });
+    "#,
+    );
+    rig.disable(plugin);
+    let file = rig.home.join("plugins-data/MessageLoggerEnhanced.json");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved, json!({"closed":true}));
+    assert!(!file.with_extension("json.tmp").exists());
+}
+
+#[test]
+fn enhanced_logger_honors_saving_switched_off_before_a_pending_batch() {
+    use crate::api::state::{ingest, message_override, reset};
+    let mut rig = Rig::new();
+    reset();
+    let key = "plugins.MessageLoggerEnhanced.saveMessages";
+    settings_model::set(key, true);
+    rig.builtin("MessageLoggerEnhanced");
+    let create = r#"{"id":"84","channel_id":"42","author":{"id":"1","username":"fixture"},"content":"first"}"#;
+    ingest("MESSAGE_CREATE", create);
+    rig.after("MESSAGE_CREATE", create);
+    let edit = r#"{"id":"84","channel_id":"42","content":"second"}"#;
+    rig.before("MESSAGE_UPDATE", edit);
+    ingest("MESSAGE_UPDATE", edit);
+    rig.after("MESSAGE_UPDATE", edit);
+    assert!(matches!(rig.before("MESSAGE_DELETE", create), Some(Verdict::Drop)));
+    settings_model::set(key, false);
+    rig.engine.handle(Task::Setting(key.to_owned()));
+    rig.engine.fire_all_timers();
+    settings_model::remove(key);
+    assert!(rig.storage("MessageLoggerEnhanced")["loggedMessages"].is_null());
+    let row = message_override(84).unwrap();
+    assert!(row.hidden && !row.has_history && !row.deleted);
+    reset();
+}
+
+#[test]
+fn enhanced_logger_ready_persists_pending_history_without_recreating_previous_rows() {
+    use crate::api::state::{ingest, message_override, reset};
+    let mut rig = Rig::new();
+    reset();
+    rig.builtin("MessageLoggerEnhanced");
+    let create = r#"{"id":"38","channel_id":"42","author":{"id":"1","username":"fixture"},"content":"first"}"#;
+    ingest("MESSAGE_CREATE", create);
+    rig.after("MESSAGE_CREATE", create);
+    let edit = r#"{"id":"38","channel_id":"42","content":"second"}"#;
+    rig.before("MESSAGE_UPDATE", edit);
+    ingest("MESSAGE_UPDATE", edit);
+    rig.after("MESSAGE_UPDATE", edit);
+    ingest("MESSAGE_UPDATE", r#"{"id":"38","channel_id":"42","content":"latest"}"#);
+    assert!(matches!(rig.before("MESSAGE_DELETE", create), Some(Verdict::Drop)));
+    ingest("READY", "{}");
+    rig.after("READY", "{}");
+    rig.engine.fire_all_timers();
+    let logs = rig.storage("MessageLoggerEnhanced");
+    assert_eq!(logs["loggedMessages"][0]["content"], "first -> second");
+    assert_eq!(logs["loggedMessages"][1]["content"], "latest");
+    assert!(message_override(38).is_none());
+    reset();
+}
+
+#[test]
+fn native_media_plugins_expose_the_restart_requirement_in_the_registry() {
+    let mut rig = Rig::new();
+    for (name, needs_restart) in [
+        ("NeverPausePreviews", true),
+        ("StreamingCodecDisabler", true),
+        ("VolumeBooster", true),
+        ("BiggerStreamPreview", false),
+    ] {
+        rig.builtin(name);
+        let plugin = plugins::all().into_iter().find(|p| p.name == name).unwrap();
+        assert_eq!(plugin.restart_needed, needs_restart, "{name}");
+        rig.disable(name);
+    }
+}
+
+#[test]
+fn enhanced_logger_alone_renders_edits_and_removes_retained_deletes_from_the_message_menu() {
+    use crate::api::state::{ingest, message_override, reset};
+    let mut rig = Rig::new();
+    reset();
+    let plugin = "MessageLoggerEnhanced";
+    rig.builtin(plugin);
+    let id = 300_000_000_000_000_003_u64;
+    let create = json!({"id":id.to_string(),"channel_id":"42","author":{"id":"1","username":"nobody"},"content":"first -> second"}).to_string();
+    ingest("MESSAGE_CREATE", &create);
+    let edit = json!({"id":id.to_string(),"channel_id":"42","content":"third"}).to_string();
+    assert!(matches!(rig.before("MESSAGE_UPDATE", &edit), Some(Verdict::Pass)));
+    ingest("MESSAGE_UPDATE", &edit);
+    rig.after("MESSAGE_UPDATE", &edit);
+    rig.engine.fire_all_timers();
+    let ov = message_override(id).unwrap();
+    assert_eq!(ov.edit_lines[0].segments[0].text, "first -> second");
+    let delete = json!({"id":id.to_string(),"channel_id":"42"}).to_string();
+    assert!(matches!(rig.before("MESSAGE_DELETE", &delete), Some(Verdict::Drop)));
+    rig.engine.fire_all_timers();
+    let ov = message_override(id).unwrap();
+    assert!(ov.deleted && ov.has_history);
+    assert_eq!(ov.delete_style, "overlay");
+    let logs = rig.storage(plugin);
+    assert_eq!(logs["loggedMessages"][1]["content"], "third");
+    let context = json!({"target":"message","messageId":id.to_string(),"channelId":"42"});
+    let menu = rig.patch_menu("message", context.clone(), json!([]));
+    assert!(menu.to_string().contains("mle-remove-message"));
+    rig.click("context_menu", plugin, "mle-remove-message", context);
+    assert_eq!(rig.storage(plugin)["loggedMessages"], json!([]));
+    let ov = message_override(id).unwrap();
+    assert!(ov.hidden && !ov.deleted && !ov.has_history);
+    reset();
+}
+
+#[test]
+fn enhanced_logger_skips_blacklisted_ephemeral_unknown_and_previous_session_messages() {
+    use crate::api::state::{ingest, reset};
+    let mut rig = Rig::new();
+    reset();
+    settings_model::put("plugins.MessageLoggerEnhanced.blacklistedIds", json!("43"));
+    rig.builtin("MessageLoggerEnhanced");
+    for (id, channel, flags) in [("11", "43", 0), ("12", "42", 64), ("13", "42", 0)] {
+        let payload = json!({"id":id,"channel_id":channel,"flags":flags,"author":{"id":"1","username":"nobody"},"content":"fixture"}).to_string();
+        ingest("MESSAGE_CREATE", &payload);
+        rig.after("MESSAGE_CREATE", &payload);
+        if id == "13" {
+            ingest("READY", "{}");
+            rig.after("READY", "{}");
+        }
+        assert!(matches!(rig.before("MESSAGE_DELETE", &payload), Some(Verdict::Pass)));
+        rig.after("MESSAGE_DELETE", &payload);
+    }
+    rig.engine.fire_all_timers();
+    assert!(rig.storage("MessageLoggerEnhanced")["loggedMessages"].is_null());
+    settings_model::remove("plugins.MessageLoggerEnhanced.blacklistedIds");
+    reset();
+}
+
+#[test]
+fn both_loggers_see_the_same_delete_once_when_the_base_plugin_loads_first() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    rig.builtin("MessageLogger");
+    rig.builtin("MessageLoggerEnhanced");
+    let create =
+        r#"{"id":"300000000000000004","channel_id":"42","author":{"id":"1","username":"nobody"},"content":"fixture"}"#;
+    rig.before("MESSAGE_CREATE", create);
+    crate::api::state::ingest("MESSAGE_CREATE", create);
+    rig.after("MESSAGE_CREATE", create);
+    assert!(matches!(rig.before("MESSAGE_DELETE", create), Some(Verdict::Drop)));
+    rig.engine.fire_all_timers();
+    let logs = rig.storage("MessageLoggerEnhanced");
+    assert_eq!(logs["loggedMessages"].as_array().unwrap().len(), 1);
+    assert_eq!(logs["loggedMessages"][0]["content"], "fixture");
+    assert_eq!(
+        crate::api::state::message_override(300000000000000004)
+            .unwrap()
+            .delete_style,
+        "text"
+    );
+    crate::api::state::reset();
+}
+
+#[test]
+fn enhanced_logger_keeps_only_received_bulk_rows_and_applies_retention_to_native_history() {
+    use crate::api::state::{ingest, message_override, reset};
+    let mut rig = Rig::new();
+    reset();
+    settings_model::put("plugins.MessageLoggerEnhanced.messageLimit", json!(1));
+    rig.builtin("MessageLoggerEnhanced");
+    for id in ["11", "12"] {
+        let payload =
+            json!({"id":id,"channel_id":"42","author":{"id":"1","username":"nobody"},"content":"fixture"}).to_string();
+        ingest("MESSAGE_CREATE", &payload);
+        rig.after("MESSAGE_CREATE", &payload);
+    }
+    let Some(Verdict::Replace(rest)) =
+        rig.before("MESSAGE_DELETE_BULK", r#"{"channel_id":"42","ids":["11","12","13"]}"#)
+    else {
+        panic!("expected the unknown delete to pass");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&rest).unwrap()["ids"], json!(["13"]));
+    rig.engine.fire_all_timers();
+    assert!(message_override(11).unwrap().hidden);
+    assert!(message_override(12).unwrap().deleted);
+    assert!(message_override(13).is_none());
+    let logs = rig.storage("MessageLoggerEnhanced");
+    assert_eq!(logs["loggedMessages"].as_array().unwrap().len(), 1);
+    assert_eq!(logs["loggedMessages"][0]["id"], "12");
+    ingest("READY", "{}");
+    rig.after("READY", "{}");
+    assert!(message_override(12).is_none());
+    settings_model::remove("plugins.MessageLoggerEnhanced.messageLimit");
+    reset();
+}
+
+#[test]
+fn enhanced_logger_expires_old_server_history_at_startup_without_waiting_for_new_messages() {
+    let mut rig = Rig::new();
+    let path = rig.home.join("plugins-data");
+    std::fs::create_dir_all(&path).unwrap();
+    let dm = json!({"channelId":"42","kind":"edited","content":"fixture","at":1,"id":"11"});
+    let mut server = dm.clone();
+    server["guildId"] = json!("55");
+    server["id"] = json!("12");
+    std::fs::write(
+        path.join("MessageLoggerEnhanced.json"),
+        json!({"loggedMessages":[dm,server]}).to_string(),
+    )
+    .unwrap();
+    settings_model::put("plugins.MessageLoggerEnhanced.timeBasedCleanupMinutes", json!(5));
+    rig.builtin("MessageLoggerEnhanced");
+    assert_eq!(rig.storage("MessageLoggerEnhanced")["loggedMessages"], json!([dm]));
+    settings_model::remove("plugins.MessageLoggerEnhanced.timeBasedCleanupMinutes");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_toolbox_button_opens_and_dismisses_its_native_popout() {
+    let _home = settings_model::tests::Home::new("toolbox-button");
+    let button = plugins::equicord_toolbox::PLUGIN.header_bar_button.unwrap();
+    let closed = (button.render)().unwrap();
+    assert!(!closed.selected && closed.popout.is_none());
+    (closed.on_click)();
+    let opened = (button.render)().unwrap();
+    assert!(opened.selected && opened.popout.is_some());
+    (opened.on_dismiss.unwrap())();
+    assert!(!(button.render)().unwrap().selected);
+}
+
+#[test]
+fn crash_handler_clears_the_previous_channel_on_a_crash_event() {
+    use crate::api::datastore;
+    let mut rig = Rig::new();
+    let key = "KeepCurrentChannel_previousData";
+    datastore::set(None, key.to_owned(), json!({"channelId":"42"})).unwrap();
+    rig.builtin("CrashHandler");
+    rig.after("APP_CRASH", "{}");
+    rig.engine.fire_all_timers();
+    assert!(datastore::get(None, key).is_none());
+}
+
+#[test]
+fn support_helper_formats_the_debug_command_for_a_contributor() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    crate::api::state::ingest("READY", r#"{"user":{"id":"848339671629299742","username":"thororen"}}"#);
+    rig.builtin("SupportHelper");
+    let debug = rig.send("/equicord-debug");
+    assert!(debug.contains("Discord Phoenix"));
+    assert!(debug.contains("Platform"));
+    crate::api::state::reset();
+}
+
+#[test]
+fn contributor_badges_distinguish_a_contributor_from_an_unlisted_user() {
+    let mut rig = Rig::new();
+    rig.builtin("ContributorBadges");
+    for (user, expected) in [("848339671629299742", true), ("1", false)] {
+        rig.after("equicord:badges", &json!({"userId":user,"guildId":"55"}).to_string());
+        let shown = crate::plugin_api::badges::for_profile(user, "55")
+            .into_iter()
+            .any(|badge| badge.value["owner"] == "ContributorBadges");
+        assert_eq!(shown, expected);
+    }
+}
+
+#[test]
+fn rapid_edits_keep_the_latest_versions_in_order() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    settings_model::set("plugins.MessageLogger.enabled", false);
+    settings_model::put("plugins.MessageLoggerEnhanced.messageLimit", json!(200));
+    rig.builtin("MessageLoggerEnhanced");
+    let id = "300000000000000003";
+    let create =
+        json!({"id":id,"channel_id":"42","author":{"id":"1","username":"nobody"},"content":"first"}).to_string();
+    crate::api::state::ingest("MESSAGE_CREATE", &create);
+    rig.after("MESSAGE_CREATE", &create);
+    let updates: Vec<_> = (0..220)
+        .map(|n| json!({"id":id,"channel_id":"42","content":format!("{n} {}", "x".repeat(220))}).to_string())
+        .collect();
+    let start = Instant::now();
+    for update in &updates {
+        assert!(matches!(rig.before("MESSAGE_UPDATE", update), Some(Verdict::Pass)));
+        crate::api::state::ingest("MESSAGE_UPDATE", update);
+        rig.after("MESSAGE_UPDATE", update);
+    }
+    let callbacks = start.elapsed();
+    rig.engine.fire_all_timers();
+    rig.engine.finish_storage("MessageLoggerEnhanced");
+    println!("220 edit callbacks {callbacks:?}, with flush {:?}", start.elapsed());
+    let saved = rig.storage("MessageLoggerEnhanced");
+    let logs = saved["loggedMessages"].as_array().unwrap();
+    assert_eq!(logs.len(), 200);
+    assert!(logs[0]["content"].as_str().unwrap().starts_with("19 "));
+    assert!(logs[199]["content"].as_str().unwrap().contains(" -> 219 "));
     crate::api::state::reset();
 }
 

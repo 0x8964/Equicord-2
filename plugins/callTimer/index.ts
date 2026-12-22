@@ -1,11 +1,13 @@
 import { addChannelToolbarButton, updateHeaderBarButton } from "@api/HeaderBar";
-import { UserStore, VoiceStateStore } from "@api/Stores";
+import { ChannelStore, UserStore, VoiceStateStore } from "@api/Stores";
 import { definePluginSettings } from "@api/Settings";
 import { Devs, EquicordDevs } from "@utils/constants";
+import { roleColors } from "@utils/roleColor";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
     format: {
+        onChange: () => render(),
         type: OptionType.SELECT,
         description: "Compact or human readable format:",
         options: [
@@ -14,9 +16,9 @@ const settings = definePluginSettings({
         ],
     },
     allCallTimers: {
+        onChange: () => syncVoice(),
         type: OptionType.BOOLEAN,
-        description: "Add call timer to all users in a server voice channel",
-        restartNeeded: true,
+        description: "Show other participants in the call timer popout.",
         default: false,
     },
     showWithoutHover: {
@@ -26,18 +28,21 @@ const settings = definePluginSettings({
         default: false,
     },
     showRoleColor: {
+        onChange: () => render(),
         type: OptionType.BOOLEAN,
-        description: "Show the user's role color (if this plugin in enabled)",
+        description: "Use role colors in the call timer popout.",
         restartNeeded: false,
         default: false,
     },
     trackSelf: {
+        onChange: () => syncVoice(),
         type: OptionType.BOOLEAN,
         description: "Also track yourself",
         restartNeeded: false,
         default: false,
     },
     showSeconds: {
+        onChange: () => render(),
         type: OptionType.BOOLEAN,
         description: "Show seconds in the timer",
         restartNeeded: false,
@@ -86,9 +91,11 @@ function render() {
     let popout: Equicord.UiNode | null = null;
     if (expanded) {
         const children: Equicord.UiNode[] = [{ type: "heading", title: "Call duration " + label }];
+        const guild = settings.store.showRoleColor && ChannelStore.getChannel(channel)?.guild_id;
+        const color = guild ? roleColors(guild) : undefined;
         for (const [id, since] of members) {
             const user = UserStore.getUser(id);
-            children.push({ type: "text", text: (user?.global_name || user?.username || id) + "  " + duration(now - since) });
+            children.push({ type: "text", color: color?.(id), text: (user?.global_name || user?.username || id) + "  " + duration(now - since) });
         }
         popout = { type: "stack", gap: 6, children };
     }

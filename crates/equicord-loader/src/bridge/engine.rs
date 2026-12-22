@@ -11,6 +11,7 @@ use rquickjs::{CatchResultExt, Context, Ctx, Function, Object, Persistent, Runti
 use serde_json::{Value, json};
 
 use super::prelude_bytecode::PreludeBytecode;
+use super::storage::{self, HistoryWriter};
 use super::{MetaEntry, Source, Task};
 use crate::api::gateway::{self, Verdict};
 use crate::api::settings_model::{Choice, Choices, Literal, Setting};
@@ -40,6 +41,7 @@ const MOST_AUDIO_OPS: usize = 4096;
 
 #[derive(Default)]
 struct Shared {
+    history: RefCell<HistoryWriter>,
     owner: gateway::Owner,
     deadline: Cell<Option<Instant>>,
     interrupted: Cell<bool>,
@@ -499,16 +501,15 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
         Function::new(ctx.clone(), move || std::fs::read_to_string(storage_path(&owner)).ok())?,
     )?;
     let owner = name.to_owned();
+    let state = shared.clone();
     host.set(
         "writeStorage",
         Function::new(ctx.clone(), move |json: String| {
             let path = storage_path(&owner);
-            let tmp = path.with_extension("json.tmp");
-            let written = std::fs::create_dir_all(home().join("plugins-data"))
-                .and_then(|()| std::fs::write(&tmp, json))
-                .and_then(|()| std::fs::rename(&tmp, &path));
-            if let Err(err) = written {
-                log(&format!("{owner}: storage could not be saved: {err}"));
+            if owner == storage::LOGGER {
+                state.history.borrow_mut().save(&path, json);
+            } else {
+                storage::write(&owner, &path, json);
             }
         })?,
     )?;
@@ -1568,7 +1569,7 @@ impl Engine {
             description: leak(source.manifest["description"].as_str().unwrap_or("")),
             authors: source.authors,
             tags: source.tags,
-            restart_needed: false,
+            restart_needed: crate::patches::media::requires_restart(&source.name),
             required: source.required,
             vencord: source.vencord,
             modified: source.modified,
@@ -1689,6 +1690,7 @@ impl Engine {
     }
 
     fn release(&self, name: &str) {
+        self.finish_storage(name);
         for surface in crate::plugin_api::surface_classes::release(name) {
             super::send(Task::RefreshSurface {
                 owner: name.to_owned(),
@@ -1718,6 +1720,12 @@ impl Engine {
         crate::plugin_api::audio_player::clear_owner(name);
         crate::api::local_net::clear_owner(name);
         crate::components::plugin_modal::clear_owner(name);
+    }
+
+    pub(super) fn finish_storage(&self, name: &str) {
+        if name == storage::LOGGER {
+            self.shared.history.borrow_mut().finish();
+        }
     }
 
     fn stop(&mut self, index: usize) {
@@ -1822,6 +1830,13 @@ impl Engine {
         let mut data = data;
         let mut changed = false;
         let mut listeners = self.listeners("before", event);
+        if matches!(
+            event,
+            "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK" | "equicord:local-message-delete"
+        ) {
+            // The base logger can consume the delete before Enhanced snapshots the message.
+            listeners.sort_by_key(|&index| self.loaded[index].plugin.name != "MessageLoggerEnhanced");
+        }
         if event == "equicord:keydown" && listeners.len() > 1 {
             // A recording or an active DM cycle gets first refusal before the general tab shortcuts.
             listeners.sort_by_key(|&index| match self.loaded[index].plugin.name {

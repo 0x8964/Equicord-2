@@ -55,6 +55,7 @@ struct FaceNames {
 }
 
 static FONT_ALIASES: LazyLock<Mutex<FaceNames>> = LazyLock::new(Mutex::default);
+static ALIAS_REVISION: AtomicUsize = AtomicUsize::new(0);
 type FontStack = Arc<[&'static str]>;
 static UI_STACK: LazyLock<Mutex<FontStack>> = LazyLock::new(Mutex::default);
 static CODE_STACK: LazyLock<Mutex<FontStack>> = LazyLock::new(Mutex::default);
@@ -974,6 +975,7 @@ fn ensure_font_face_registered(rule: styles::FontFaceRule, active: &mut HashMap<
                     .unwrap_or_else(|e| e.into_inner())
                     .registered
                     .insert(key, alias);
+                ALIAS_REVISION.fetch_add(1, Ordering::Release);
                 request_font_refresh();
             } else if !queued {
                 trace_path("font-face download failed");
@@ -1092,6 +1094,9 @@ fn sync_palette(theme: styles::ThemePalette) {
         let mut names = FONT_ALIASES.lock().unwrap_or_else(|e| e.into_inner());
         let changed = names.active != active;
         names.active = active;
+        if changed {
+            ALIAS_REVISION.fetch_add(1, Ordering::Release);
+        }
         changed
     };
     let plugin = settings_model::get_or("plugins.FontLoader.enabled", false)
@@ -1448,6 +1453,7 @@ fn install_pending_fonts(text_system: *const c_void) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
 struct FamilyPlan<'a> {
     ui: Option<&'a str>,
     code: Option<&'a str>,
@@ -1658,13 +1664,38 @@ fn planned_family<'a>(family: &str, plan: &FamilyPlan<'a>, restored: bool) -> Op
     replacement(family, plan)
 }
 
-fn styled_family(raw: [u8; 24], plan: &FamilyPlan<'_>) -> Option<[u8; 24]> {
+fn styled_family(raw: [u8; 24], plan: &FamilyPlan<'static>) -> Option<[u8; 24]> {
+    #[derive(Clone, Copy)]
+    struct LastFamily {
+        raw: [u8; 24],
+        plan: FamilyPlan<'static>,
+        revision: usize,
+        result: [u8; 24],
+    }
+    thread_local! {
+        static LAST: std::cell::Cell<Option<LastFamily>> = const { std::cell::Cell::new(None) };
+    }
+    let revision = ALIAS_REVISION.load(Ordering::Acquire);
+    if let Some(last) = LAST.get()
+        && last.raw == raw
+        && last.plan == *plan
+        && last.revision == revision
+    {
+        return Some(last.result);
+    }
     let original = original_family(raw);
     let family = readable_family(&original)?;
     let Some(next) = planned_family(family, plan, original != raw) else {
         return (original != raw).then_some(original);
     };
-    computed_family(original, &resolve_alias_or_self(next)).or(Some(original))
+    let result = computed_family(original, &resolve_alias_or_self(next)).unwrap_or(original);
+    LAST.set(Some(LastFamily {
+        raw,
+        plan: *plan,
+        revision,
+        result,
+    }));
+    Some(result)
 }
 
 /// Write the theme family into one computed `TextStyle` when that field is a 24-byte `SharedString`.
@@ -2296,6 +2327,26 @@ fn install_enabled(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_computed_styles_follow_the_current_family_plan() {
+        let raw = gpui_inline_shared_str("gg sans").unwrap();
+        let plan = FamilyPlan {
+            ui: Some("Tilt Neon"),
+            code: None,
+        };
+        let expected = styled_family(raw, &plan).unwrap();
+        let start = std::time::Instant::now();
+        for _ in 0..100_000 {
+            assert_eq!(styled_family(std::hint::black_box(raw), &plan), Some(expected));
+        }
+        println!("100000 computed styles {:?}", start.elapsed());
+        let next = FamilyPlan {
+            ui: Some("Other"),
+            code: None,
+        };
+        assert_ne!(styled_family(raw, &next), Some(expected));
+    }
 
     #[test]
     fn adjusted_text_system_pointer_skips_the_sixteen_byte_header() {
@@ -2974,6 +3025,13 @@ mod tests {
         reserve_family("Tilt Neon");
         sync_palette(styles::palette_from_css(css, false));
         assert_eq!(current_plan().ui, Some("Tilt Neon"));
+        let mut style = [0xa5; 256];
+        style[96..120].copy_from_slice(&gpui_inline_shared_str("gg sans").unwrap());
+        let original = style;
+        apply_computed_font(style.as_mut_ptr(), 96);
+        assert_ne!(style[96..120], original[96..120]);
+        assert_eq!(style[..96], original[..96]);
+        assert_eq!(style[120..], original[120..]);
         let mut runs = [
             gpui_inline_shared_str("gg sans").unwrap(),
             static_family("ABC Ginto Discord Nord"),

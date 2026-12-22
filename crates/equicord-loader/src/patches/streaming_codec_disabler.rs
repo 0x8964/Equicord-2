@@ -165,29 +165,25 @@ fn filtered_caps(caps: *const CodecCaps) -> Option<(Vec<[u8; CAP_SIZE]>, bool)> 
     }
     // SAFETY: `caps` is the builder's borrowed Vec of 0x68-byte codec capabilities.
     let caps = unsafe { &*caps };
-    if caps.ptr.is_null() || caps.len > 64 {
+    if caps.ptr.is_null() || caps.len == 0 || caps.len > caps.cap || caps.len > 64 {
         return None;
     }
     // SAFETY: the Vec holds `len` initialized entries.
     let entries = unsafe { std::slice::from_raw_parts(caps.ptr, caps.len) };
-    let name = |entry: &[u8; CAP_SIZE]| -> &[u8] {
+    let mut kept = Vec::with_capacity(entries.len());
+    for entry in entries {
         let ptr = usize::from_le_bytes(entry[8..16].try_into().unwrap_or_default());
         let len = usize::from_le_bytes(entry[16..24].try_into().unwrap_or_default());
-        if ptr == 0 || len > 16 {
-            return &[];
+        if ptr == 0 || !(1..=16).contains(&len) {
+            return None;
         }
         // SAFETY: bytes 8..24 of a codec capability are its name's pointer and length.
-        unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }
-    };
-    let mut kept: Vec<[u8; CAP_SIZE]> = entries
-        .iter()
-        .filter(|entry| !disabled.contains(&name(entry)))
-        .copied()
-        .collect();
-    if kept.is_empty() {
-        kept = entries.iter().filter(|entry| name(entry) == b"VP8").copied().collect();
+        let name = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+        if !disabled.contains(&name) {
+            kept.push(*entry);
+        }
     }
-    if kept.is_empty() {
+    if kept.is_empty() || kept.len() == entries.len() {
         return None;
     }
     Some((kept, disabled.contains(&b"H264".as_slice())))
@@ -211,6 +207,7 @@ extern "C-unwind" fn codec_offers_detour(out: *mut u8, caps: *const CodecCaps, f
     let flags = match (no_h264, FLAGS_BY_REFERENCE.load(Ordering::Relaxed)) {
         (false, _) => flags,
         (true, false) => flags & !(1u64 << bit),
+        (true, true) if flags == 0 || bit >= 128 => return orig(out, caps, flags),
         (true, true) => {
             // SAFETY: `flags` points at the caller's flag struct on its stack, which spans the forced byte.
             unsafe { std::ptr::copy_nonoverlapping(flags as *const u8, copy.as_mut_ptr(), 16) };
@@ -303,6 +300,33 @@ pub fn install(image: &Image) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codec_filter_preserves_order_and_returns_the_original_offer_on_invalid_or_empty_results() {
+        let _home = settings_model::tests::Home::new("codec-fallback");
+        let entries = [b"H264".as_slice(), b"VP8", b"VP9", b"AV1"].map(|name| {
+            let mut entry = [0; CAP_SIZE];
+            entry[8..16].copy_from_slice(&(name.as_ptr() as usize).to_le_bytes());
+            entry[16..24].copy_from_slice(&name.len().to_le_bytes());
+            entry
+        });
+        let mut caps = CodecCaps {
+            cap: 4,
+            ptr: entries.as_ptr(),
+            len: 4,
+        };
+        settings_model::set("plugins.StreamingCodecDisabler.disableAv1Codec", true);
+        assert!(filtered_caps(&caps).is_none());
+        settings_model::set("plugins.StreamingCodecDisabler.enabled", true);
+        assert_eq!(filtered_caps(&caps), Some((entries[..3].to_vec(), false)));
+        caps.cap = 3;
+        assert!(filtered_caps(&caps).is_none());
+        caps.cap = 4;
+        for key in ["disableH264Codec", "disableVP8Codec", "disableVP9Codec"] {
+            settings_model::set(&format!("plugins.StreamingCodecDisabler.{key}"), true);
+        }
+        assert!(filtered_caps(&caps).is_none());
+    }
 
     #[test]
     fn locates_the_sites() {

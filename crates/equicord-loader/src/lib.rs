@@ -252,14 +252,9 @@ fn on_attach() {
         status.push(patches::disable_call_idle::install(host));
         status.push(patches::unlimited_accounts::install(host));
         status.push(patches::bypass_pin_prompt::install(host));
-        status.push(patches::limitless_screenshare::install(host));
-        status.push(patches::streaming_codec_disabler::install(host));
+        status.extend(patches::media::install(host));
         status.push(patches::no_rpc::install(host));
-        status.push(patches::volume_booster::install(host));
-        status.push(patches::block_krisp::install(host));
         status.push(patches::unlocked_avatar_zoom::install(host));
-        status.push(patches::no_mosaic::install(host));
-        status.extend(patches::never_pause_previews::install(host));
         status.push(patches::better_upload_button::install(host));
         status.push(patches::no_typing_animation::install(host));
         status.push(patches::gif_paste::install(host));
@@ -277,7 +272,6 @@ fn on_attach() {
         status.push(patches::force_owner_crown::install(host));
         status.push(patches::clickable_roles::install(host));
         status.push(crate::plugin_api::member_list_decorators::rows::install(host));
-        status.push(patches::alt_krisp_switch::install(host));
         status.push(patches::advanced_permissions::install(host));
         status.push(patches::always_expand_profiles::install(host));
         status.push(patches::always_expand_roles::install(host));
@@ -343,7 +337,9 @@ fn on_attach() {
     std::thread::spawn(move || {
         if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             #[cfg(all(windows, target_arch = "x86_64"))]
-            patches::block_krisp::preload_media_cache();
+            if api::settings_model::get_or("plugins.BlockKrisp.enabled", false) {
+                patches::block_krisp::preload_media_cache();
+            }
             log(&format!(
                 "loaded into {}",
                 std::env::current_exe().map_or_else(|_| "the host".into(), |p| p.display().to_string())

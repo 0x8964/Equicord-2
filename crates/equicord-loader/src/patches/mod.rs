@@ -32,6 +32,7 @@ pub mod limitless_screenshare;
 pub(crate) mod locate;
 #[cfg(target_os = "macos")]
 pub mod macos_appkit;
+pub(crate) mod media;
 pub mod message_alerts;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod messages;

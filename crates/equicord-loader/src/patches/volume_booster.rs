@@ -531,6 +531,17 @@ mod tests {
     }
 
     #[test]
+    fn the_volume_setting_restores_the_stock_ceiling_on_disable() {
+        let _home = settings_model::tests::Home::new("volume-settings");
+        settings_model::set("plugins.VolumeBooster.enabled", true);
+        assert_eq!(volume_boost_max_percent(), 400.0);
+        settings_model::put("plugins.VolumeBooster.multiplier", serde_json::json!(3.5));
+        assert_eq!(volume_boost_max_percent(), 700.0);
+        settings_model::set("plugins.VolumeBooster.enabled", false);
+        assert_eq!(volume_boost_max_percent(), 200.0);
+    }
+
+    #[test]
     fn encodes_volume_booster_amplitude_clamps() {
         assert_eq!(volume_boost_amplitude_hi16(false, 200.0), 0x4348);
         assert_eq!(volume_boost_amplitude_hi16(false, 1000.0), 0x4348);
