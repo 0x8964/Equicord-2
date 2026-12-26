@@ -4,7 +4,8 @@ import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 
 import { join, resolve } from "node:path";
 
 const action = process.argv[2];
-const target = resolve(process.env.CARGO_TARGET_DIR || "target");
+// The drive letter follows the shell, so d: and D: have to compare equal.
+const target = resolve(process.env.CARGO_TARGET_DIR || "target").replace(/^[a-z]:/, drive => drive.toUpperCase());
 const release = join(target, "release");
 const record = "target/windows-release.json";
 const injector = "equicord-inject.exe";
