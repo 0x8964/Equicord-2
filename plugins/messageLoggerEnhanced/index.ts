@@ -110,10 +110,61 @@ function listLabel(listType: "blacklistedIds" | "whitelistedIds", idType: "User"
     return parseIdSet(settings.store[listType]).has(id) ? `Remove ${idType} From ${list}` : `${list} ${idType}`;
 }
 
+interface TrackedRow {
+    channelId: string;
+    deleted: boolean;
+    signature: string;
+}
+
 const pendingEdits: LoggedEntry[] = [];
 let editTimer: ReturnType<typeof setTimeout> | undefined;
 let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
-const rows = new Map<string, LoggedEntry>();
+const rows = new Map<string, TrackedRow>();
+const mutedGuilds = new Map<string, number | null>();
+const mutedChannels = new Map<string, number | null>();
+
+function muteExpiry(muted: unknown, muteConfig: Record<string, any> | null | undefined): number | null | undefined {
+    if (!muted) return undefined;
+    const endTime = muteConfig?.end_time;
+    if (typeof endTime === "string") {
+        const parsed = Date.parse(endTime);
+        if (!Number.isNaN(parsed)) return parsed > Date.now() ? parsed : undefined;
+    }
+    return null;
+}
+
+function isMutedIn(map: Map<string, number | null>, id: string | undefined): boolean {
+    if (!id) return false;
+    const expiry = map.get(id);
+    if (expiry === undefined) return false;
+    if (expiry !== null && expiry <= Date.now()) {
+        map.delete(id);
+        return false;
+    }
+    return true;
+}
+
+function recordGuildSettings(entry: Record<string, any>): void {
+    if (!entry) return;
+    if (typeof entry.guild_id === "string") {
+        const expiry = muteExpiry(entry.muted, entry.mute_config);
+        if (expiry !== undefined) mutedGuilds.set(entry.guild_id, expiry);
+        else mutedGuilds.delete(entry.guild_id);
+    }
+    if (Array.isArray(entry.channel_overrides)) {
+        for (const ov of entry.channel_overrides) {
+            if (typeof ov?.channel_id !== "string") continue;
+            const expiry = muteExpiry(ov.muted, ov.mute_config);
+            if (expiry !== undefined) mutedChannels.set(ov.channel_id, expiry);
+            else mutedChannels.delete(ov.channel_id);
+        }
+    }
+}
+
+function editBeforeText(entry: LoggedEntry): string {
+    const idx = entry.editOffset ?? entry.content.indexOf(" -> ");
+    return idx >= 0 ? entry.content.slice(0, idx) : entry.content;
+}
 
 function clearRow(entry: Pick<LoggedEntry, "id" | "channelId" | "kind">): void {
     rows.delete(entry.id);
@@ -128,29 +179,70 @@ function syncRows(logs: LoggedEntry[], changed: LoggedEntry[]): void {
         rows.clear();
         return;
     }
-    const retained = new Set(logs);
-    for (const row of rows.values()) {
-        if (!retained.has(row)) clearRow(row);
+    const grouped = new Map<string, { channelId: string; deleted: boolean; edits: string[] }>();
+    for (const entry of logs) {
+        if (!/^\d+$/.test(entry.id)) continue;
+        let state = grouped.get(entry.id);
+        if (!state) {
+            state = { channelId: entry.channelId, deleted: false, edits: [] };
+            grouped.set(entry.id, state);
+        }
+        if (entry.kind === "deleted") {
+            state.deleted = true;
+        } else {
+            state.edits.push(editBeforeText(entry));
+        }
     }
-    const latest = new Map(changed.map(entry => [entry.id, entry]));
-    for (const entry of latest.values()) {
-        if (!retained.has(entry)) {
-            if (entry.kind === "deleted") clearRow(entry);
+
+    for (const [id, row] of [...rows.entries()]) {
+        if (!grouped.has(id)) {
+            clearRow({ id, channelId: row.channelId, kind: row.deleted ? "deleted" : "edited" });
+        }
+    }
+
+    const dirtyIds = new Set<string>();
+    for (const entry of changed) {
+        if (/^\d+$/.test(entry.id)) dirtyIds.add(entry.id);
+    }
+    for (const [id, row] of rows) {
+        const next = grouped.get(id);
+        if (next) {
+            const sig = `${next.deleted ? 1 : 0}:${next.edits.slice(-16).join("\0")}`;
+            if (sig !== row.signature) dirtyIds.add(id);
+        }
+    }
+
+    for (const id of dirtyIds) {
+        const state = grouped.get(id);
+        if (!state) {
+            const changedEntry = changed.find(e => e.id === id);
+            if (changedEntry?.kind === "deleted") clearRow(changedEntry);
             continue;
         }
-        if (!/^\d+$/.test(entry.id)) continue;
-        const deleted = entry.kind === "deleted";
-        const text = entry.content.slice(0, entry.editOffset);
-        updateMessage(entry.channelId, entry.id, {
+        const visibleEdits = state.edits.slice(-16);
+        const signature = `${state.deleted ? 1 : 0}:${visibleEdits.join("\0")}`;
+        updateMessage(state.channelId, id, {
             __equicordMessageLogger: {
-                deleted, deleteStyle: "overlay", hasHistory: true,
-                editLines: deleted ? [] : [{ segments: [{ type: "unchanged", text }], suffix: "(edited)" }],
+                deleted: state.deleted,
+                deleteStyle: "overlay",
+                hasHistory: true,
+                editLines: visibleEdits.map(text => ({
+                    segments: [{ type: "unchanged", text }],
+                    suffix: "(edited)",
+                })),
             },
         });
-        rows.set(entry.id, entry);
+        rows.delete(id);
+        rows.set(id, { channelId: state.channelId, deleted: state.deleted, signature });
         if (rows.size > 2000) {
-            const oldest = rows.values().next().value;
-            if (oldest) clearRow(oldest);
+            const oldest = rows.entries().next().value;
+            if (oldest) {
+                clearRow({
+                    id: oldest[0],
+                    channelId: oldest[1].channelId,
+                    kind: oldest[1].deleted ? "deleted" : "edited",
+                });
+            }
         }
     }
 }
@@ -305,6 +397,16 @@ function shouldIgnore(msg: CachedMsg, isGhostPing: boolean): boolean {
     if (isGhostPing || alwaysLogDM) return false;
 
     if (isAuthorW || isChannelW) return false;
+    if (settings.store.ignoreMutedGuilds && isMutedIn(mutedGuilds, guildId)) return true;
+    const parentId = typeof ch?.parent_id === "string" ? ch.parent_id : undefined;
+    const categoryId = ch?.type === 10 || ch?.type === 11 || ch?.type === 12
+        ? (typeof ChannelStore.getChannel(parentId ?? "")?.parent_id === "string"
+            ? ChannelStore.getChannel(parentId ?? "")!.parent_id
+            : parentId)
+        : parentId;
+    if (settings.store.ignoreMutedCategories && isMutedIn(mutedChannels, categoryId)) return true;
+    if (settings.store.ignoreMutedChannels && isMutedIn(mutedChannels, msg.channelId)) return true;
+
     const activeCh = getActiveChannelId();
     if (settings.store.alwaysLogCurrentChannel && activeCh && msg.channelId === activeCh) {
         return false;
@@ -740,6 +842,17 @@ async function handleImportLogs(): Promise<void> {
             const msg = item?.message ?? item;
             const id = String(msg?.id ?? item?.message_id ?? "");
             if (!id) continue;
+            const kind = msg?.kind === "edited" || item?.status === "EDITED" ? "edited" : "deleted";
+            const attachments = Array.isArray(msg?.attachments)
+                ? msg.attachments
+                    .filter((a: any) => a && typeof a.filename === "string")
+                    .map((a: any) => ({
+                        filename: a.filename,
+                        ...(typeof a.url === "string" ? { url: a.url } : {}),
+                        ...(typeof a.contentType === "string" ? { contentType: a.contentType } : {}),
+                        ...(typeof a.size === "number" ? { size: a.size } : {}),
+                    }))
+                : undefined;
             const entry: LoggedEntry = {
                 id,
                 channelId: String(msg?.channelId ?? msg?.channel_id ?? ""),
@@ -747,7 +860,11 @@ async function handleImportLogs(): Promise<void> {
                 authorId: msg?.authorId ?? msg?.author?.id,
                 author: typeof msg?.author === "string" ? msg.author : String(msg?.author?.username ?? "unknown"),
                 content: String(msg?.content ?? ""),
-                kind: msg?.kind === "edited" || item?.status === "EDITED" ? "edited" : "deleted",
+                kind,
+                ...(kind === "edited" && typeof msg?.editOffset === "number" && msg.editOffset >= 0 ? { editOffset: msg.editOffset } : {}),
+                ...(msg?.ghostPing ? { ghostPing: true } : {}),
+                ...(attachments?.length ? { attachments } : {}),
+                ...(msg?.hasEmbeds ? { hasEmbeds: true } : {}),
                 at: typeof msg?.at === "number" ? msg.at : Date.now(),
             };
             const key = `${entry.id}:${entry.kind}:${entry.at}`;
@@ -1022,7 +1139,10 @@ function captureDelete(id: string, channelId?: string, before = false): boolean 
     if (!channelId || !id || pendingDeletes.size >= 4000) return false;
     const pending = pendingDeletes.get(id);
     if (pending) return pending.keep && pending.message.channelId === channelId;
-    if (loggedDeletedIds.has(id)) return rows.get(id)?.kind === "deleted" && rows.get(id)?.channelId === channelId;
+    if (loggedDeletedIds.has(id)) {
+        const row = rows.get(id);
+        return Boolean(row?.deleted && row.channelId === channelId);
+    }
     const standalone = before && !isPluginEnabled("MessageLogger") && settings.store.saveMessages;
     const cached = recentCache.get(id);
     const fromStore = standalone || !cached ? MessageStore.getMessage(channelId, id) : undefined;
@@ -1059,7 +1179,13 @@ function resetSession(reconnecting = false): void {
     // READY has already dropped native overrides for the previous session.
     if (reconnecting) rows.clear();
     flushLogs(reconnecting);
-    for (const row of rows.values()) clearRow(row);
+    for (const [id, row] of [...rows.entries()]) {
+        clearRow({ id, channelId: row.channelId, kind: row.deleted ? "deleted" : "edited" });
+    }
+    if (!reconnecting) {
+        mutedGuilds.clear();
+        mutedChannels.clear();
+    }
     recentCache.clear();
     loggedDeletedIds.clear();
     currentChannelId = null;
@@ -1220,8 +1346,9 @@ function buildSubmenu(scopes: readonly ("server" | "channel" | "user")[], includ
                     const mid = String(event.messageId);
                     const loggedEntry = getLogs().find(e => e.id === mid && e.kind === "deleted");
                     const cid = event.channelId ? String(event.channelId) : loggedEntry?.channelId;
+                    const wasTracked = !isPluginEnabled("MessageLogger") && rows.has(mid);
                     const removed = removePermanentLog(mid);
-                    if (cid) {
+                    if (cid && !wasTracked) {
                         updateMessage(cid, mid, {
                             ...(loggedEntry?.kind === "deleted" ? { __equicordHidden: true } : {}),
                             __equicordClearMessageLogger: true,
@@ -1362,6 +1489,19 @@ definePlugin({
     },
 
     gateway: {
+        READY(data: Record<string, any>) {
+            mutedGuilds.clear();
+            mutedChannels.clear();
+            const entries = Array.isArray(data?.user_guild_settings)
+                ? data.user_guild_settings
+                : Array.isArray(data?.user_guild_settings?.entries)
+                    ? data.user_guild_settings.entries
+                    : [];
+            for (const entry of entries) recordGuildSettings(entry);
+        },
+        USER_GUILD_SETTINGS_UPDATE(entry: Record<string, any>) {
+            recordGuildSettings(entry);
+        },
         "equicord:extension-click"(event: { slot?: string; messageId?: string }) {
             if (event.slot === "message_edit_history" && event.messageId && rows.has(event.messageId)
                 && !isPluginEnabled("MessageLogger")) openLogsModal(`message:${event.messageId}`);

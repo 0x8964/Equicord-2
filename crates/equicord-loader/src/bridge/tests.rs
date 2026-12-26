@@ -2529,6 +2529,17 @@ fn call_timer_and_typing_tweaks_use_the_live_channel_stores() {
         entry("TypingTweaks").unwrap().meta["node"]["children"][1]["color"],
         "#00ff00"
     );
+    rig.after(
+        "TYPING_START",
+        r#"{"channel_id":"300000000000000001","guild_id":"55","user_id":"2","member":{"nick":"other","roles":["81"]}}"#,
+    );
+    let children = entry("TypingTweaks").unwrap().meta["node"]["children"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert_eq!(children[2]["color"], "#00ff00");
+    assert_eq!(children[3]["color"], "#0000ff");
+    assert_eq!(children.last().unwrap()["text"], "are typing");
     rig.after("READY", "{}");
     assert!(entry("TypingTweaks").is_none());
     clear_active_channel();
@@ -2677,21 +2688,28 @@ fn enhanced_logger_alone_renders_edits_and_removes_retained_deletes_from_the_mes
     let id = 300_000_000_000_000_003_u64;
     let create = json!({"id":id.to_string(),"channel_id":"42","author":{"id":"1","username":"nobody"},"content":"first -> second"}).to_string();
     ingest("MESSAGE_CREATE", &create);
-    let edit = json!({"id":id.to_string(),"channel_id":"42","content":"third"}).to_string();
-    assert!(matches!(rig.before("MESSAGE_UPDATE", &edit), Some(Verdict::Pass)));
-    ingest("MESSAGE_UPDATE", &edit);
-    rig.after("MESSAGE_UPDATE", &edit);
+    let edit1 = json!({"id":id.to_string(),"channel_id":"42","content":"third"}).to_string();
+    assert!(matches!(rig.before("MESSAGE_UPDATE", &edit1), Some(Verdict::Pass)));
+    ingest("MESSAGE_UPDATE", &edit1);
+    rig.after("MESSAGE_UPDATE", &edit1);
+    let edit2 = json!({"id":id.to_string(),"channel_id":"42","content":"fourth"}).to_string();
+    assert!(matches!(rig.before("MESSAGE_UPDATE", &edit2), Some(Verdict::Pass)));
+    ingest("MESSAGE_UPDATE", &edit2);
+    rig.after("MESSAGE_UPDATE", &edit2);
     rig.engine.fire_all_timers();
     let ov = message_override(id).unwrap();
+    assert_eq!(ov.edit_lines.len(), 2);
     assert_eq!(ov.edit_lines[0].segments[0].text, "first -> second");
+    assert_eq!(ov.edit_lines[1].segments[0].text, "third");
     let delete = json!({"id":id.to_string(),"channel_id":"42"}).to_string();
     assert!(matches!(rig.before("MESSAGE_DELETE", &delete), Some(Verdict::Drop)));
     rig.engine.fire_all_timers();
     let ov = message_override(id).unwrap();
     assert!(ov.deleted && ov.has_history);
+    assert_eq!(ov.edit_lines.len(), 2);
     assert_eq!(ov.delete_style, "overlay");
     let logs = rig.storage(plugin);
-    assert_eq!(logs["loggedMessages"][1]["content"], "third");
+    assert_eq!(logs["loggedMessages"][2]["content"], "fourth");
     let context = json!({"target":"message","messageId":id.to_string(),"channelId":"42"});
     let menu = rig.patch_menu("message", context.clone(), json!([]));
     assert!(menu.to_string().contains("mle-remove-message"));
@@ -2699,6 +2717,145 @@ fn enhanced_logger_alone_renders_edits_and_removes_retained_deletes_from_the_mes
     assert_eq!(rig.storage(plugin)["loggedMessages"], json!([]));
     let ov = message_override(id).unwrap();
     assert!(ov.hidden && !ov.deleted && !ov.has_history);
+    reset();
+}
+
+#[test]
+fn enhanced_logger_retains_surviving_edit_lines_when_an_older_edit_is_evicted_on_delete() {
+    use crate::api::state::{ingest, message_override, reset};
+    let mut rig = Rig::new();
+    reset();
+    let plugin = "MessageLoggerEnhanced";
+    settings_model::put("plugins.MessageLoggerEnhanced.messageLimit", json!(2));
+    rig.builtin(plugin);
+    let id = 300_000_000_000_000_005_u64;
+    let create = json!({"id":id.to_string(),"channel_id":"42","author":{"id":"1","username":"nobody"},"content":"v1"})
+        .to_string();
+    ingest("MESSAGE_CREATE", &create);
+    for content in ["v2", "v3"] {
+        let edit = json!({"id":id.to_string(),"channel_id":"42","content":content}).to_string();
+        assert!(matches!(rig.before("MESSAGE_UPDATE", &edit), Some(Verdict::Pass)));
+        ingest("MESSAGE_UPDATE", &edit);
+        rig.after("MESSAGE_UPDATE", &edit);
+    }
+    rig.engine.fire_all_timers();
+    let ov = message_override(id).unwrap();
+    assert_eq!(ov.edit_lines.len(), 2);
+
+    // The delete pushes the log count to 3, evicting the oldest edit ("v1 -> v2") while
+    // keeping "v2 -> v3" and the delete entry.
+    assert!(matches!(rig.before("MESSAGE_DELETE", &create), Some(Verdict::Drop)));
+    rig.engine.fire_all_timers();
+    let ov = message_override(id).unwrap();
+    assert!(ov.deleted && ov.has_history);
+    assert_eq!(ov.edit_lines.len(), 1);
+    assert_eq!(ov.edit_lines[0].segments[0].text, "v2");
+    settings_model::remove("plugins.MessageLoggerEnhanced.messageLimit");
+    reset();
+}
+
+#[test]
+fn enhanced_logger_honors_muted_guilds_categories_and_channels_with_whitelist_override() {
+    use crate::api::state::{ingest, reset};
+    let mut rig = Rig::new();
+    reset();
+    settings_model::set("plugins.MessageLoggerEnhanced.cacheMessagesFromServers", true);
+    settings_model::set("plugins.MessageLoggerEnhanced.alwaysLogCurrentChannel", false);
+    settings_model::set("plugins.MessageLoggerEnhanced.ignoreMutedGuilds", true);
+    settings_model::set("plugins.MessageLoggerEnhanced.ignoreMutedCategories", true);
+    settings_model::set("plugins.MessageLoggerEnhanced.ignoreMutedChannels", true);
+    settings_model::put("plugins.MessageLoggerEnhanced.whitelistedIds", json!("1004"));
+    rig.builtin("MessageLoggerEnhanced");
+
+    let ready = json!({
+        "user": { "id": "848339671629299742", "username": "thororen" },
+        "guilds": [
+            {
+                "id": "55",
+                "channels": [
+                    { "id": "1001", "type": 0 },
+                    { "id": "1002", "type": 0, "parent_id": "2001" },
+                    { "id": "1003", "type": 0 },
+                    { "id": "1004", "type": 0 }
+                ]
+            },
+            {
+                "id": "56",
+                "channels": [
+                    { "id": "1005", "type": 0 }
+                ]
+            }
+        ],
+        "user_guild_settings": {
+            "entries": [
+                {
+                    "guild_id": "55",
+                    "muted": false,
+                    "channel_overrides": [
+                        { "channel_id": "1001", "muted": true },
+                        { "channel_id": "2001", "muted": true },
+                        { "channel_id": "1004", "muted": true }
+                    ]
+                },
+                {
+                    "guild_id": "56",
+                    "muted": true
+                }
+            ]
+        }
+    })
+    .to_string();
+    ingest("READY", &ready);
+    rig.after("READY", &ready);
+
+    let send_and_delete = |rig: &mut Rig, id: &str, ch: &str, guild: &str| {
+        let payload = json!({
+            "id": id,
+            "channel_id": ch,
+            "guild_id": guild,
+            "author": { "id": "1", "username": "nobody" },
+            "content": format!("msg-{id}")
+        })
+        .to_string();
+        ingest("MESSAGE_CREATE", &payload);
+        rig.after("MESSAGE_CREATE", &payload);
+        let _ = rig.before("MESSAGE_DELETE", &payload);
+        rig.after("MESSAGE_DELETE", &payload);
+    };
+
+    // 1001 muted channel -> ignored; 1002 muted category 2001 -> ignored; 1005 muted guild 56 -> ignored.
+    send_and_delete(&mut rig, "11", "1001", "55");
+    send_and_delete(&mut rig, "12", "1002", "55");
+    send_and_delete(&mut rig, "13", "1005", "56");
+    // 1003 unmuted -> logged; 1004 muted but whitelisted -> logged.
+    send_and_delete(&mut rig, "14", "1003", "55");
+    send_and_delete(&mut rig, "15", "1004", "55");
+
+    // Unmuting guild 56 dynamically via USER_GUILD_SETTINGS_UPDATE allows logging there.
+    rig.after(
+        "USER_GUILD_SETTINGS_UPDATE",
+        r#"{"guild_id":"56","muted":false,"channel_overrides":[]}"#,
+    );
+    send_and_delete(&mut rig, "16", "1005", "56");
+
+    rig.engine.fire_all_timers();
+    let logs = rig.storage("MessageLoggerEnhanced")["loggedMessages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let logged_ids: Vec<&str> = logs.iter().filter_map(|e| e["id"].as_str()).collect();
+    assert_eq!(logged_ids, ["14", "15", "16"]);
+
+    for key in [
+        "plugins.MessageLoggerEnhanced.cacheMessagesFromServers",
+        "plugins.MessageLoggerEnhanced.alwaysLogCurrentChannel",
+        "plugins.MessageLoggerEnhanced.ignoreMutedGuilds",
+        "plugins.MessageLoggerEnhanced.ignoreMutedCategories",
+        "plugins.MessageLoggerEnhanced.ignoreMutedChannels",
+        "plugins.MessageLoggerEnhanced.whitelistedIds",
+    ] {
+        settings_model::remove(key);
+    }
     reset();
 }
 

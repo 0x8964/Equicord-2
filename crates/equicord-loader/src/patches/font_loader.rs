@@ -1670,32 +1670,39 @@ fn styled_family(raw: [u8; 24], plan: &FamilyPlan<'static>) -> Option<[u8; 24]> 
         raw: [u8; 24],
         plan: FamilyPlan<'static>,
         revision: usize,
-        result: [u8; 24],
+        result: Option<[u8; 24]>,
     }
     thread_local! {
         static LAST: std::cell::Cell<Option<LastFamily>> = const { std::cell::Cell::new(None) };
     }
+    // Only inline (`< 0x18`) and `'static` (`0x18`) strings have stable representations; `Arc<str>` (`0x19`)
+    // pointers can be freed and reused.
+    let cacheable = raw[0] <= 0x18;
     let revision = ALIAS_REVISION.load(Ordering::Acquire);
-    if let Some(last) = LAST.get()
+    if cacheable
+        && let Some(last) = LAST.get()
         && last.raw == raw
         && last.plan == *plan
         && last.revision == revision
     {
-        return Some(last.result);
+        return last.result;
     }
     let original = original_family(raw);
-    let family = readable_family(&original)?;
-    let Some(next) = planned_family(family, plan, original != raw) else {
-        return (original != raw).then_some(original);
-    };
-    let result = computed_family(original, &resolve_alias_or_self(next)).unwrap_or(original);
-    LAST.set(Some(LastFamily {
-        raw,
-        plan: *plan,
-        revision,
-        result,
-    }));
-    Some(result)
+    let result = readable_family(&original).and_then(|family| {
+        let Some(next) = planned_family(family, plan, original != raw) else {
+            return (original != raw).then_some(original);
+        };
+        Some(computed_family(original, &resolve_alias_or_self(next)).unwrap_or(original))
+    });
+    if cacheable {
+        LAST.set(Some(LastFamily {
+            raw,
+            plan: *plan,
+            revision,
+            result,
+        }));
+    }
+    result
 }
 
 /// Write the theme family into one computed `TextStyle` when that field is a 24-byte `SharedString`.
@@ -2346,6 +2353,14 @@ mod tests {
             code: None,
         };
         assert_ne!(styled_family(raw, &next), Some(expected));
+
+        // Non-replaced static families cache `None` while `Arc<str>` (`0x19`) is never cached.
+        let mono = static_family("gg sans mono");
+        assert_eq!(styled_family(mono, &plan), None);
+        assert_eq!(styled_family(mono, &plan), None);
+        let mut arc = [0u8; 24];
+        arc[0] = 0x19;
+        assert_eq!(styled_family(arc, &plan), None);
     }
 
     #[test]

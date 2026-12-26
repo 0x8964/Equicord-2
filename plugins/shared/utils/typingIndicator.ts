@@ -63,7 +63,7 @@ export function typingIndicator(options: () => Options) {
             for (const [index, user] of group.entries()) {
                 children.push({ type: "text", text: user.name.slice(0, 14) + (index + 1 < group.length ? "," : ""), size: 12, color: user.color ?? "muted" });
             }
-            children.push({ type: "text", text: "are typing" + where, size: 12, color: "muted" });
+            children.push({ type: "text", text: "are typing" + where + (config.dots ? "..." : ""), size: 12, color: "muted" });
         } else {
             children.push({ type: "text", text, size: 12, color: group.length === 1 ? latest.color ?? "muted" : "muted" });
         }

@@ -239,8 +239,12 @@ pub fn install(image: &Image) -> Vec<String> {
         Ok(targets) => targets,
         Err(error) => return vec![format!("NeverPausePreviews: {error}")],
     };
-    let (Some(calls), Some(policy)) = (targets.calls_visibility_update, targets.video_policy_set_app_visible) else {
-        return vec!["NeverPausePreviews: calls visibility or video policy unavailable".to_owned()];
+    let (calls, policy) = match (targets.calls_visibility_update, targets.video_policy_set_app_visible) {
+        (Some(calls), Some(policy)) => (calls, policy),
+        _ => match locate_never_pause_previews_x86(image) {
+            Ok(pair) => pair,
+            Err(error) => return vec![format!("NeverPausePreviews: {error}")],
+        },
     };
     let app = targets.set_app_visible;
     let window = targets.set_window_visible;
