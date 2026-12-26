@@ -18,7 +18,6 @@ const settings = definePluginSettings({
     },
 });
 
-const channelToGuild = new Map<string, string>();
 const dmUsers = new Map<string, string>(); // lower username -> id
 const globalUsers = new Map<string, string>(); // lower username -> id
 const guildUsers = new Map<string, Map<string, string>>(); // guildId -> (lower username/nick -> id)
@@ -41,11 +40,6 @@ function getGuildMap(guildId: string): Map<string, string> {
 
 function recordGuild(g: Record<string, any>): void {
     if (typeof g?.id !== "string") return;
-    if (Array.isArray(g.channels)) {
-        for (const ch of g.channels) {
-            if (typeof ch?.id === "string") channelToGuild.set(ch.id, g.id);
-        }
-    }
     const map = getGuildMap(g.id);
     if (Array.isArray(g.members)) {
         for (const m of g.members) {
@@ -79,14 +73,7 @@ function recordDmChannel(ch: Record<string, any>): void {
 
 function hydrateFromStores(): void {
     for (const g of GuildStore.getGuilds()) recordGuild(g);
-    for (const ch of ChannelStore.getChannels()) {
-        if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
-            channelToGuild.set(ch.id, ch.guild_id);
-        }
-        if (ch?.type === 1 || ch?.type === 3 || Array.isArray(ch?.recipients) || Array.isArray(ch?.recipient_ids)) {
-            recordDmChannel(ch);
-        }
-    }
+    for (const ch of ChannelStore.getPrivateChannels()) recordDmChannel(ch);
     for (const rel of RelationshipStore.getFriends()) {
         const u = rel?.user ?? (typeof rel?.id === "string" ? UserStore.getUser(rel.id) : undefined);
         if (u) indexUser(globalUsers, u.id, u.username, u.global_name);
@@ -121,7 +108,6 @@ definePlugin({
     },
 
     stop() {
-        channelToGuild.clear();
         dmUsers.clear();
         globalUsers.clear();
         guildUsers.clear();
@@ -161,16 +147,8 @@ definePlugin({
             if (typeof g?.id === "string") guildUsers.delete(g.id);
         },
         CHANNEL_CREATE(ch: Record<string, any>) {
-            if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
-                channelToGuild.set(ch.id, ch.guild_id);
-            }
             if (ch?.type === 1 || ch?.type === 3 || Array.isArray(ch?.recipients) || Array.isArray(ch?.recipient_ids)) {
                 recordDmChannel(ch);
-            }
-        },
-        CHANNEL_UPDATE(ch: Record<string, any>) {
-            if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
-                channelToGuild.set(ch.id, ch.guild_id);
             }
         },
         GUILD_MEMBER_ADD(m: Record<string, any>) {
@@ -216,7 +194,7 @@ definePlugin({
 
     onBeforeMessageSend(channelId, message) {
         if (typeof message.content !== "string" || !message.content.includes("@")) return;
-        const guildId = channelToGuild.get(channelId) ?? ChannelStore.getChannel(channelId)?.guild_id;
+        const guildId = ChannelStore.getChannel(channelId)?.guild_id;
         const currentGuildMap = typeof guildId === "string" ? guildUsers.get(guildId) : undefined;
 
         // Preserve fenced and inline code spans untouched.

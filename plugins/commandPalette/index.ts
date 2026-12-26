@@ -47,7 +47,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "CommandPalette",
-    description: "Raycast style command palette for running actions anywhere in Discord",
+    description: "Raycast style command palette for running actions anywhere in Discord.",
     tags: ["Customisation", "Commands", "Shortcuts"],
     authors: [EquicordDevs.justjxke],
     settings,

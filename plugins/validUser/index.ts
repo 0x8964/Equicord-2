@@ -139,7 +139,7 @@ function hydrateMentions(msg: Record<string, any>): boolean {
 
 definePlugin({
     name: "ValidUser",
-    description: "Fix mentions for unknown users showing up as '@unknown-user' (hover over a mention to fix it)",
+    description: "Fix mentions for unknown users showing up as '@unknown-user' (hover over a mention to fix it).",
     authors: [Devs.Ven, Devs.Dolfies],
     isVencord: true,
     tags: ["Chat", "Utility"],

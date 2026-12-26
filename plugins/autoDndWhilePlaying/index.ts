@@ -87,7 +87,7 @@ function handleActivities(activities: unknown): void {
 
 definePlugin({
     name: "AutoDNDWhilePlaying",
-    description: "Automatically updates your online status (online, idle, dnd) when launching games",
+    description: "Automatically updates your online status (online, idle, dnd) when launching games.",
     authors: [Devs.thororen],
     tags: ["Activity", "Utility"],
     settings,

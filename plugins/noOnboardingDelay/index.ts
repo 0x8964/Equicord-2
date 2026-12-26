@@ -19,7 +19,7 @@ let removeStyle: (() => void) | undefined;
 
 definePlugin({
     name: "NoOnboardingDelay",
-    description: "Skips the slow and annoying onboarding delay",
+    description: "Skips the slow and annoying onboarding delay.",
     tags: ["Utility", "Servers"],
     authors: [Devs.nekohaxx],
     isVencord: true,

@@ -624,7 +624,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "CustomRPC",
-    description: "Add a fully customisable Rich Presence (Game status) to your Discord profile",
+    description: "Add a fully customisable Rich Presence (Game status) to your Discord profile.",
     tags: ["Activity", "Customisation"],
     authors: [Devs.captain, Devs.AutumnVN, Devs.nin0dev, Devs.c0nnorgg],
     isVencord: true,

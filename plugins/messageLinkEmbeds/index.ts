@@ -229,7 +229,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "MessageLinkEmbeds",
-    description: "Adds a preview to messages that link another message",
+    description: "Adds a preview to messages that link another message.",
     authors: [Devs.TheSun, Devs.Ven, Devs.RyanCaoDev],
     isVencord: true,
     tags: ["Chat", "Appearance"],

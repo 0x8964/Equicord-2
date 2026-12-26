@@ -129,7 +129,7 @@ function syncFriendBadges(): void {
 
 definePlugin({
     name: "FriendshipRanks",
-    description: "Adds badges showcasing how long you have been friends with a user for",
+    description: "Adds badges showcasing how long you have been friends with a user for.",
     tags: ["Friends"],
     authors: [Devs.Samwich, EquicordDevs.lucabeyer],
     settings,

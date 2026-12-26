@@ -7,7 +7,7 @@ const stagedByChannel = new Map<string, { stickerIds: string[]; stagedAt: number
 
 definePlugin({
     name: "StickerPaste",
-    description: "Makes picking a sticker in the sticker picker insert it into the chatbox instead of instantly sending",
+    description: "Makes picking a sticker in the sticker picker insert it into the chatbox instead of instantly sending.",
     tags: ["Emotes", "Chat"],
     authors: [Devs.ImBanana],
     isVencord: true,

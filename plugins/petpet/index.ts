@@ -6,7 +6,7 @@ migratePluginSettings("PetPet", "petpet");
 
 definePlugin({
     name: "PetPet",
-    description: "Adds a /petpet slash command to create headpet gifs from any image",
+    description: "Adds a /petpet slash command to create headpet gifs from any image.",
     tags: ["Fun", "Commands"],
     authors: [Devs.Ven, Devs.u32],
     isVencord: true,

@@ -280,7 +280,7 @@ function connectWebsocket() {
 
 definePlugin({
     name: "OrbolayBridge",
-    description: "Bridge plugin to connect Orbolay to Discord",
+    description: "Bridge plugin to connect Orbolay to Discord.",
     tags: ["Utility", "Voice"],
     authors: [EquicordDevs.SpikeHD],
     settings,

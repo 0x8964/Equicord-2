@@ -113,7 +113,7 @@ function handleCrash(reason?: unknown): void {
 
 definePlugin({
     name: "CrashHandler",
-    description: "Utility plugin for handling and possibly recovering from crashes without a restart",
+    description: "Utility plugin for handling and possibly recovering from crashes without a restart.",
     tags: ["Utility", "Developers"],
     authors: [Devs.Nuckyz],
     isVencord: true,

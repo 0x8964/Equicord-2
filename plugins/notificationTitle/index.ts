@@ -153,7 +153,7 @@ function shouldNotify(channel: Record<string, any> | undefined, message: Record<
 
 definePlugin({
     name: "NotificationTitle",
-    description: "Makes desktop notifications more informative",
+    description: "Makes desktop notifications more informative.",
     tags: ["Appearance", "Notifications"],
     authors: [Devs.Kyuuhachi],
 

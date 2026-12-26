@@ -59,7 +59,7 @@ function scrubUsers(users: any): boolean {
 
 definePlugin({
     name: "ILoveSpam",
-    description: "Do not hide messages from 'likely spammers'",
+    description: "Do not hide messages from 'likely spammers'.",
     authors: [Devs.botato, Devs.Nyako],
     isVencord: true,
     tags: ["Utility", "Chat"],

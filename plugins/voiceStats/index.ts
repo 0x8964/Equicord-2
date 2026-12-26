@@ -1,5 +1,5 @@
 import * as Storage from "@api/Storage";
-import { ChannelStore, GuildStore, UserStore, VoiceStateStore } from "@api/Stores";
+import { UserStore, VoiceStateStore } from "@api/Stores";
 import { EquicordDevs } from "@utils/constants";
 import definePlugin from "@utils/types";
 
@@ -90,7 +90,7 @@ function updateOccupant(userId: string, newChannel: string | null): void {
 
 definePlugin({
     name: "VoiceStats",
-    description: "Shows how long you've spent in voice with each user in their profile",
+    description: "Shows how long you've spent in voice with each user in their profile.",
     authors: [EquicordDevs.Moowi],
     tags: ["Voice", "Friends"],
     renderProfileSection: {
@@ -117,21 +117,8 @@ definePlugin({
         loadTotals();
         const me = UserStore.getCurrentUser();
         if (typeof me?.id === "string") selfId = me.id;
-        for (const g of GuildStore.getGuilds()) {
-            if (Array.isArray(g?.voice_states)) {
-                for (const vs of g.voice_states) {
-                    if (typeof vs?.user_id === "string") {
-                        updateOccupant(vs.user_id, typeof vs.channel_id === "string" ? vs.channel_id : null);
-                    }
-                }
-            }
-        }
-        for (const ch of ChannelStore.getChannels()) {
-            if (typeof ch?.id === "string" && (ch.type === 2 || ch.type === 13)) {
-                for (const vs of VoiceStateStore.getVoiceStatesForChannel(ch.id)) {
-                    if (typeof vs?.user_id === "string") updateOccupant(vs.user_id, ch.id);
-                }
-            }
+        for (const vs of VoiceStateStore.getAllVoiceStates()) {
+            if (typeof vs?.user_id === "string" && typeof vs?.channel_id === "string") updateOccupant(vs.user_id, vs.channel_id);
         }
         if (selfId) {
             const myCh = userChannel.get(selfId) ?? VoiceStateStore.getVoiceStateForUser(selfId)?.channel_id;

@@ -12,7 +12,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "ImageFilename",
-    description: "Display the file name of images & GIFs as a tooltip when hovering over them",
+    description: "Display the file name of images & GIFs as a tooltip when hovering over them.",
     tags: ["Media", "Utility"],
     authors: [Devs.Ven],
     isVencord: true,

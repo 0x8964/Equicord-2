@@ -12,7 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
+
+use crate::utils::lazy_json::{LazyObject, LazyText};
 
 const MAX_USERS: usize = 4096;
 const MAX_PRESENCES: usize = 2048;
@@ -112,7 +115,7 @@ struct ClientState {
     self_activities: Box<str>,
     users: HashMap<String, Box<str>>,
     user_order: VecDeque<String>,
-    guilds: HashMap<String, Box<str>>,
+    guilds: HashMap<String, LazyText>,
     guild_owners: HashMap<u64, u64>,
     channels: HashMap<String, (Option<String>, Box<str>)>,
     relationships: HashMap<String, (Option<u64>, Box<str>)>,
@@ -564,7 +567,7 @@ fn record_guild(state: &mut ClientState, guild: &Value, self_member: Option<Valu
     if let (Ok(id), Some(owner)) = (gid.parse(), summary["owner_id"].as_str().and_then(|o| o.parse().ok())) {
         state.guild_owners.insert(id, owner);
     }
-    state.guilds.insert(gid.to_owned(), compact(&summary));
+    state.guilds.insert(gid.to_owned(), compact(&summary).into());
 }
 
 fn member_user_id(member: &Value) -> Option<&str> {
@@ -796,7 +799,7 @@ pub fn ingest(event: &str, data_json: &str) {
                 } else {
                     roles.push(role.clone());
                 }
-                *raw = compact(&g);
+                *raw = compact(&g).into();
             }
         }
         "GUILD_ROLE_DELETE" => {
@@ -808,7 +811,7 @@ pub fn ingest(event: &str, data_json: &str) {
                 && let Some(roles) = g.get_mut("roles").and_then(Value::as_array_mut)
             {
                 roles.retain(|r| r.get("id").and_then(Value::as_str) != Some(rid));
-                *raw = compact(&g);
+                *raw = compact(&g).into();
             }
         }
         "GUILD_MEMBERS_CHUNK" => {
@@ -835,7 +838,7 @@ pub fn ingest(event: &str, data_json: &str) {
                             }
                         }
                     }
-                    *raw = compact(&g);
+                    *raw = compact(&g).into();
                 }
             }
         }
@@ -853,7 +856,7 @@ pub fn ingest(event: &str, data_json: &str) {
                     fields.remove("guild_id");
                 }
                 put_self_member(members, me);
-                *raw = compact(&g);
+                *raw = compact(&g).into();
             }
         }
         "USER_UPDATE" => {
@@ -912,7 +915,7 @@ pub fn ingest(event: &str, data_json: &str) {
                 && !cids.iter().any(|v| v.as_str() == Some(cid))
             {
                 cids.push(Value::String(cid.to_owned()));
-                *raw = compact(&g);
+                *raw = compact(&g).into();
             }
         }
         "CHANNEL_DELETE" | "THREAD_DELETE" => {
@@ -932,7 +935,7 @@ pub fn ingest(event: &str, data_json: &str) {
                     let before = cids.len();
                     cids.retain(|v| v.as_str() != Some(id));
                     if cids.len() != before {
-                        *raw = compact(&g);
+                        *raw = compact(&g).into();
                     }
                 }
             }
@@ -1051,6 +1054,52 @@ pub fn ingest(event: &str, data_json: &str) {
     drop(previous);
 }
 
+/// A guild split into its fields, so a reader of its name does not parse its members.
+pub fn guild(id: &str) -> Option<Arc<LazyObject>> {
+    with_state(|s| s.guilds.get(id)?.object()).flatten()
+}
+
+pub fn guilds() -> Vec<Arc<LazyObject>> {
+    with_state(|s| s.guilds.values().filter_map(LazyText::object).collect()).unwrap_or_default()
+}
+
+fn direct_message<'a>(state: &'a ClientState, user_id: &str) -> Option<&'a str> {
+    state
+        .channels
+        .values()
+        .filter(|(gid, raw)| gid.is_none() && raw.contains(user_id))
+        .map(|(_, raw)| raw.as_ref())
+        .find(|raw| {
+            serde_json::from_str::<Value>(raw).is_ok_and(|channel| {
+                let has = |key: &str| {
+                    channel[key]
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|r| r == user_id || r["id"] == user_id))
+                };
+                channel["type"] == 1 && (has("recipient_ids") || has("recipients"))
+            })
+        })
+}
+
+fn guild_member(guild_id: &str, user_id: &str) -> Option<String> {
+    let guild = guild(guild_id)?;
+    let Some(field) = guild.field("members") else {
+        let short: Value = serde_json::from_str(&guild.short).ok()?;
+        let members = short["members"].as_array()?;
+        return members
+            .iter()
+            .find(|m| member_user_id(m) == Some(user_id))
+            .map(Value::to_string);
+    };
+    let members: Vec<&RawValue> = serde_json::from_str(guild.json(field)).ok()?;
+    members
+        .into_iter()
+        .map(RawValue::get)
+        .filter(|raw| raw.contains(user_id))
+        .find(|raw| serde_json::from_str::<Value>(raw).is_ok_and(|m| member_user_id(&m) == Some(user_id)))
+        .map(str::to_owned)
+}
+
 /// Fast zero-re-serialization JSON query interface called from QuickJS (`equicord.stores.*`).
 pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
     match op {
@@ -1070,11 +1119,10 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
             }
             "null".to_owned()
         }
-        "guild" => with_state(|s| s.guilds.get(arg1).map_or("null", |v| v.as_ref()).to_owned())
-            .unwrap_or_else(|| "null".to_owned()),
-        "guilds" => {
-            with_state(|s| join_json_array(s.guilds.values().map(|v| v.as_ref()))).unwrap_or_else(|| "[]".to_owned())
+        "guild" => {
+            with_state(|s| s.guilds.get(arg1).map_or("null", |v| &**v).to_owned()).unwrap_or_else(|| "null".to_owned())
         }
+        "guilds" => with_state(|s| join_json_array(s.guilds.values().map(|v| &**v))).unwrap_or_else(|| "[]".to_owned()),
         "channel" => with_state(|s| s.channels.get(arg1).map_or("null", |(_, v)| v.as_ref()).to_owned())
             .unwrap_or_else(|| "null".to_owned()),
         "channels" => with_state(|s| {
@@ -1086,6 +1134,21 @@ pub fn query_json(op: &str, arg1: &str, arg2: &str) -> String {
             )
         })
         .unwrap_or_else(|| "[]".to_owned()),
+        "privateChannels" => with_state(|s| {
+            join_json_array(
+                s.channels
+                    .values()
+                    .filter(|(gid, _)| gid.is_none())
+                    .map(|(_, v)| v.as_ref()),
+            )
+        })
+        .unwrap_or_else(|| "[]".to_owned()),
+        "dmChannel" => with_state(|s| direct_message(s, arg1).map(str::to_owned))
+            .flatten()
+            .unwrap_or_else(|| "null".to_owned()),
+        "voiceStates" => with_state(|s| join_json_array(s.voice_states.values().map(|(_, v)| v.as_ref())))
+            .unwrap_or_else(|| "[]".to_owned()),
+        "member" => guild_member(arg1, arg2).unwrap_or_else(|| "null".to_owned()),
         "relationship" => with_state(|s| s.relationships.get(arg1).map_or("null", |(_, v)| v.as_ref()).to_owned())
             .unwrap_or_else(|| "null".to_owned()),
         "relationships" => with_state(|s| {
@@ -1259,14 +1322,14 @@ pub fn hydrate_guild_async(guild_id: u64) {
                                 .unwrap_or_default();
                             merged.extend(cids);
                             g["channel_ids"] = json!(unique_channel_ids(&merged));
-                            *raw = compact(&g);
+                            *raw = compact(&g).into();
                         }
                     } else {
                         let shell = json!({
                             "id": gid_str2,
                             "channel_ids": unique_channel_ids(&cids),
                         });
-                        s.guilds.insert(gid_str2.clone(), compact(&shell));
+                        s.guilds.insert(gid_str2.clone(), compact(&shell).into());
                     }
                 });
             }

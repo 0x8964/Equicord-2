@@ -1,6 +1,6 @@
 import { definePluginSettings, migrateSettingsFromPlugin } from "@api/Settings";
 import * as Storage from "@api/Storage";
-import { ChannelStore, GuildStore, UserStore, VoiceStateStore } from "@api/Stores";
+import { ChannelStore, UserStore, VoiceStateStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import { speak } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
@@ -20,8 +20,6 @@ const userChannels = new Map<string, string>();
 const userMute = new Map<string, boolean>();
 const userDeaf = new Map<string, boolean>();
 const userIdentities = new Map<string, UserIdentity>();
-const channelNames = new Map<string, string>();
-const channelTypes = new Map<string, number>();
 
 function cleanName(str: string): string {
     const replacer = settings.store.latinOnly
@@ -170,12 +168,6 @@ function recordUser(id: string, username?: string, globalName?: string | null, n
     userIdentities.set(id, { username: uname, displayName: dname, nickname: nname });
 }
 
-function recordChannel(ch: Record<string, any>): void {
-    if (typeof ch?.id !== "string") return;
-    if (typeof ch.name === "string") channelNames.set(ch.id, ch.name);
-    if (typeof ch.type === "number") channelTypes.set(ch.id, ch.type);
-}
-
 function recordVoiceState(vs: Record<string, any>): void {
     if (typeof vs?.user_id === "string" && typeof vs?.channel_id === "string" && vs.channel_id) {
         userChannels.set(vs.user_id, vs.channel_id);
@@ -185,53 +177,22 @@ function recordVoiceState(vs: Record<string, any>): void {
 }
 
 function hydrateVoiceStates(): void {
-    const allVoiceStates = (VoiceStateStore as { voiceStates?: () => Record<string, any>[] }).voiceStates?.();
-    if (Array.isArray(allVoiceStates)) {
-        for (const vs of allVoiceStates) recordVoiceState(vs);
-    }
-    for (const ch of ChannelStore.getChannels()) {
-        if (typeof ch?.id !== "string") continue;
-        const t = Number(ch.type);
-        if (t !== 2 && t !== 13) continue;
-        for (const vs of VoiceStateStore.getVoiceStatesForChannel(ch.id)) {
-            recordVoiceState(vs);
-        }
-    }
-}
-
-function recordGuild(g: Record<string, any>): void {
-    if (Array.isArray(g?.channels)) {
-        for (const ch of g.channels) recordChannel(ch);
-    }
-    if (Array.isArray(g?.members)) {
-        for (const m of g.members) {
-            if (typeof m?.user?.id === "string") {
-                recordUser(m.user.id, m.user.username, m.user.global_name, m.nick);
-            }
-        }
-    }
-    if (Array.isArray(g?.voice_states)) {
-        for (const vs of g.voice_states) {
-            recordVoiceState(vs);
-        }
-    }
+    for (const vs of VoiceStateStore.getAllVoiceStates()) recordVoiceState(vs);
 }
 
 function getChannelName(channelId: string): string {
-    return channelNames.get(channelId) ?? ChannelStore.getChannel(channelId)?.name ?? "voice";
+    return ChannelStore.getChannel(channelId)?.name ?? "voice";
 }
 
 function isStageChannel(channelId: string | null): boolean {
-    if (!channelId) return false;
-    const t = channelTypes.get(channelId) ?? ChannelStore.getChannel(channelId)?.type;
-    return t === STAGE_CHANNEL_TYPE;
+    return channelId !== null && ChannelStore.getChannel(channelId)?.type === STAGE_CHANNEL_TYPE;
 }
 
 migrateSettingsFromPlugin("VcNarrator", "VcNarratorCustom", "enabled");
 
 definePlugin({
     name: "VcNarrator",
-    description: "Announces when users join, leave, or move voice channels via narrator",
+    description: "Announces when users join, leave, or move voice channels via narrator.",
     authors: [Devs.Ven],
     isVencord: true,
     tags: ["Voice", "Accessibility"],
@@ -242,15 +203,7 @@ definePlugin({
         if (typeof me?.id === "string") {
             selfId = me.id;
             recordUser(me.id, me.username, me.global_name);
-            const myVs = VoiceStateStore.getVoiceStateForUser(me.id);
-            if (typeof myVs?.channel_id === "string") {
-                userChannels.set(me.id, myVs.channel_id);
-                userMute.set(me.id, Boolean(myVs.self_mute || myVs.mute));
-                userDeaf.set(me.id, Boolean(myVs.self_deaf || myVs.deaf));
-            }
         }
-        for (const g of GuildStore.getGuilds()) recordGuild(g);
-        for (const ch of ChannelStore.getChannels()) recordChannel(ch);
         hydrateVoiceStates();
     },
 
@@ -261,8 +214,6 @@ definePlugin({
         userMute.clear();
         userDeaf.clear();
         userIdentities.clear();
-        channelNames.clear();
-        channelTypes.clear();
     },
 
     gateway: {
@@ -275,30 +226,18 @@ definePlugin({
                 selfId = uid;
                 recordUser(uid, data.user.username || "You", data.user.global_name);
             }
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) recordGuild(g);
-            }
             hydrateVoiceStates();
         },
-        READY_SUPPLEMENTAL(data: Record<string, any>) {
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) recordGuild(g);
-            }
+        READY_SUPPLEMENTAL() {
             hydrateVoiceStates();
         },
         GUILD_CREATE(g: Record<string, any>) {
-            recordGuild(g);
+            if (Array.isArray(g?.voice_states)) g.voice_states.forEach(recordVoiceState);
         },
         GUILD_MEMBER_UPDATE(m: Record<string, any>) {
             if (typeof m?.user?.id === "string") {
                 recordUser(m.user.id, m.user.username, m.user.global_name, m.nick);
             }
-        },
-        CHANNEL_CREATE(ch: Record<string, any>) {
-            recordChannel(ch);
-        },
-        CHANNEL_UPDATE(ch: Record<string, any>) {
-            recordChannel(ch);
         },
         VOICE_STATE_UPDATE(vs: Record<string, any>) {
             const uid = vs?.user_id;

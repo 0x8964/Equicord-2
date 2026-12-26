@@ -247,7 +247,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "FontLoader",
-    description: "Loads any font from Google Fonts",
+    description: "Loads any font from Google Fonts.",
     tags: ["Appearance", "Customisation"],
     authors: [EquicordDevs.vmohammad],
     settings,

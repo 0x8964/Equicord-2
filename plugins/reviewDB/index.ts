@@ -423,7 +423,7 @@ const userContextPatch: NavContextMenuPatchCallback = (children, { userId }) => 
 
 definePlugin({
     name: "ReviewDB",
-    description: "Review other users (Adds a new settings to profiles)",
+    description: "Review other users (Adds a new settings to profiles).",
     tags: ["Friends", "Servers"],
     authors: [Devs.mantikafasi, Devs.Ven],
     isVencord: true,

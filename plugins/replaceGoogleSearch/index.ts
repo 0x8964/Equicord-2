@@ -99,7 +99,7 @@ const settings = definePluginSettings({
 migratePluginSettings("ReplaceGoogleSearch", "Search");
 definePlugin({
     name: "ReplaceGoogleSearch",
-    description: "Replaces the Google search with different Engine(s)",
+    description: "Replaces the Google search with different Engine(s).",
     authors: [Devs.Moxxie, Devs.Ethan],
     isVencord: true,
     tags: ["Utility", "Customisation"],

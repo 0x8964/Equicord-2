@@ -180,7 +180,7 @@ function applyHiddenToCachedMessages() {
 
 definePlugin({
     name: "HideMedia",
-    description: "Hide attachments and embeds for individual messages via hover button",
+    description: "Hide attachments and embeds for individual messages via hover button.",
     tags: ["Chat", "Appearance"],
     authors: [Devs.Ven, Devs.c0nnorgg],
     isVencord: true,

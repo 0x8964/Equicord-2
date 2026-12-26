@@ -36,7 +36,6 @@ const PRIORITY_OPTIONS = [
 ] as const;
 
 let selfId: string | null = null;
-const channelGuilds = new Map<string, string>();
 const expanded = new Set<string>();
 let nextId = 1;
 
@@ -48,14 +47,8 @@ function resolveGuildId(msg: Record<string, any>): string | undefined {
     if (typeof msg.guild_id === "string" && msg.guild_id) return msg.guild_id;
     const channelId = typeof msg.channel_id === "string" ? msg.channel_id : "";
     if (!channelId) return undefined;
-    const mapped = channelGuilds.get(channelId);
-    if (mapped) return mapped;
-    const ch = ChannelStore.getChannel(channelId);
-    if (typeof ch?.guild_id === "string" && ch.guild_id) {
-        channelGuilds.set(channelId, ch.guild_id);
-        return ch.guild_id;
-    }
-    return undefined;
+    const guildId = ChannelStore.getChannel(channelId)?.guild_id;
+    return typeof guildId === "string" && guildId ? guildId : undefined;
 }
 
 function makeId(): string {
@@ -521,7 +514,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "KeywordNotify",
-    description: "Sends a notification if a given message matches certain keywords or regexes",
+    description: "Sends a notification if a given message matches certain keywords or regexes.",
     authors: [EquicordDevs.camila314, EquicordDevs.x3rt, EquicordDevs.benjas333],
     tags: ["Chat", "Notifications"],
     settings,
@@ -529,44 +522,16 @@ definePlugin({
     start() {
         const me = UserStore.getCurrentUser();
         if (me?.id) selfId = String(me.id);
-        for (const ch of ChannelStore.getChannels()) {
-            if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
-                channelGuilds.set(ch.id, ch.guild_id);
-            }
-        }
     },
 
     stop() {
         selfId = null;
-        channelGuilds.clear();
         expanded.clear();
     },
 
     gateway: {
-        READY(data: { user?: { id?: string; }; guilds?: { id?: string; channels?: { id?: string; }[]; }[]; }) {
+        READY(data: { user?: { id?: string; }; }) {
             if (typeof data?.user?.id === "string") selfId = data.user.id;
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
-                    if (typeof g?.id !== "string" || !Array.isArray(g.channels)) continue;
-                    for (const ch of g.channels) {
-                        if (typeof ch?.id === "string") channelGuilds.set(ch.id, g.id);
-                    }
-                }
-            }
-        },
-        GUILD_CREATE(data: { id?: string; channels?: { id?: string; }[]; }) {
-            if (typeof data?.id !== "string" || !Array.isArray(data.channels)) return;
-            for (const ch of data.channels) {
-                if (typeof ch?.id === "string") channelGuilds.set(ch.id, data.id);
-            }
-        },
-        CHANNEL_CREATE(ch: { id?: string; guild_id?: string; }) {
-            if (typeof ch?.id === "string" && typeof ch.guild_id === "string") {
-                channelGuilds.set(ch.id, ch.guild_id);
-            }
-        },
-        CHANNEL_DELETE(ch: { id?: string; }) {
-            if (typeof ch?.id === "string") channelGuilds.delete(ch.id);
         },
     },
 

@@ -30,7 +30,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "CharacterCounter",
-    description: "Adds a character counter to the chat input",
+    description: "Adds a character counter to the chat input.",
     tags: ["Utility"],
     authors: [Devs.thororen, Devs.creations],
     isVencord: true,

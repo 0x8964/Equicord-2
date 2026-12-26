@@ -172,36 +172,17 @@ function hydrateGuildVoiceStates(guild: Record<string, any> | undefined): void {
     }
 }
 
-function hydrateAllVoiceStates(clearFirst = true): void {
-    if (clearFirst) clearAllUserVoice();
+function hydrateAllVoiceStates(): void {
+    clearAllUserVoice();
     if (!running) return;
-    const allVoiceStates = (VoiceStateStore as { voiceStates?: () => Record<string, any>[] }).voiceStates?.();
-    if (Array.isArray(allVoiceStates)) {
-        for (const vs of allVoiceStates) {
-            if (typeof vs?.user_id === "string" && typeof vs?.channel_id === "string" && vs.channel_id) {
-                syncUserVoice(vs.user_id, vs.channel_id);
-            }
-        }
-    }
-    for (const g of GuildStore.getGuilds()) {
-        hydrateGuildVoiceStates(g);
-    }
-    for (const ch of ChannelStore.getChannels()) {
-        if (typeof ch?.id !== "string") continue;
-        const t = Number(ch.type);
-        if (t !== 2 && t !== 13) continue;
-        for (const vs of VoiceStateStore.getVoiceStatesForChannel(ch.id)) {
-            const uid = String(vs?.user_id ?? vs?.id ?? "");
-            if (uid && !userDisposers.has(uid)) {
-                syncUserVoice(uid, ch.id);
-            }
-        }
+    for (const vs of VoiceStateStore.getAllVoiceStates()) {
+        if (typeof vs?.user_id === "string" && typeof vs?.channel_id === "string") syncUserVoice(vs.user_id, vs.channel_id);
     }
 }
 
 definePlugin({
     name: "UserVoiceShow",
-    description: "Shows an indicator when a user is in a Voice Channel",
+    description: "Shows an indicator when a user is in a Voice Channel.",
     tags: ["Voice", "Appearance", "Friends"],
     authors: [Devs.Nuckyz, Devs.LordElias, EquicordDevs.omaw],
     isVencord: true,
@@ -230,20 +211,10 @@ definePlugin({
         };
     },
 
+    onReady: hydrateAllVoiceStates,
+    onReadySupplemental: hydrateAllVoiceStates,
+
     gateway: {
-        READY(data: { guilds?: Record<string, any>[] }) {
-            clearAllUserVoice();
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) hydrateGuildVoiceStates(g);
-            }
-            hydrateAllVoiceStates(false);
-        },
-        READY_SUPPLEMENTAL(data: { guilds?: Record<string, any>[] }) {
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) hydrateGuildVoiceStates(g);
-            }
-            hydrateAllVoiceStates(false);
-        },
         GUILD_CREATE(guild: Record<string, any>) {
             hydrateGuildVoiceStates(guild);
         },

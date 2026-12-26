@@ -138,7 +138,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "ShowConnections",
-    description: "Show connected accounts in user popouts and the DM sidebar",
+    description: "Show connected accounts in user popouts and the DM sidebar.",
     tags: ["Friends", "Appearance"],
     authors: [Devs.TheKodeToad],
     isVencord: true,

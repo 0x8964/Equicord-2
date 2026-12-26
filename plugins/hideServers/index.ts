@@ -271,7 +271,7 @@ const Patch: NavContextMenuPatchCallback = (children, { guildId }) => {
 
 definePlugin({
     name: "HideServers",
-    description: "Allows you to hide servers from the guild list and quick switcher by right clicking them",
+    description: "Allows you to hide servers from the guild list and quick switcher by right clicking them.",
     authors: [EquicordDevs.bep, EquicordDevs.Panniku],
     tags: ["Servers", "Utility"],
     settings,

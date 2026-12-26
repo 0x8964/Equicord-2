@@ -306,7 +306,17 @@ function joinRandomVoice() {
         ? new Set(RelationshipStore.getFriends().map(f => String(f?.id ?? f?.user?.id ?? "")).filter(Boolean))
         : null;
 
-    const joinable = ChannelStore.getChannels().filter(ch => {
+    const occupants = new Map<string, Record<string, any>[]>();
+    for (const state of VoiceStateStore.getAllVoiceStates()) {
+        const channelId = String(state?.channel_id ?? "");
+        const users = occupants.get(channelId);
+        if (users) users.push(state);
+        else occupants.set(channelId, [state]);
+    }
+
+    // Only a channel with someone in it can be picked.
+    const occupied = [...occupants.keys()].map(ChannelStore.getChannel).filter(ch => ch !== undefined);
+    const joinable = occupied.filter(ch => {
         const t = Number(ch?.type);
         if (t !== 2 && !(t === 13 && !settings.store.avoidStages)) return false;
         if (allowedServers !== null && !allowedServers.has(String(ch.guild_id ?? ""))) return false;
@@ -317,15 +327,12 @@ function joinRandomVoice() {
         if (!PermissionStore.can(PermissionsBits.CONNECT, ch)) return false;
         if (currentChannelId && String(ch.id) === currentChannelId) return false;
         const limit = Number(ch.user_limit ?? 0);
-        const occ = VoiceStateStore.getVoiceStatesForChannel(String(ch.id)).length;
+        const occ = occupants.get(String(ch.id))!.length;
         if (limit > 0 && occ >= limit) return false;
         return true;
     });
 
-    const candidates = joinable.filter(ch => {
-        const users = VoiceStateStore.getVoiceStatesForChannel(String(ch.id));
-        return users.length > 0 && matchesChannelFilters(ch, users);
-    });
+    const candidates = joinable.filter(ch => matchesChannelFilters(ch, occupants.get(String(ch.id))!));
 
     if (!candidates.length) {
         showToast?.("Failed to find a voice channel.");
@@ -335,7 +342,7 @@ function joinRandomVoice() {
     let pool = candidates;
     if (friendIds && friendIds.size > 0) {
         const withFriends = candidates.filter(ch =>
-            VoiceStateStore.getVoiceStatesForChannel(String(ch.id)).some(u => friendIds.has(String(u?.user_id ?? u?.id ?? ""))),
+            occupants.get(String(ch.id))!.some(u => friendIds.has(String(u?.user_id ?? u?.id ?? ""))),
         );
         if (withFriends.length > 0) pool = withFriends;
     }

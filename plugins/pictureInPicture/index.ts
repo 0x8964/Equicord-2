@@ -90,7 +90,7 @@ const cleanups: (() => void)[] = [];
 
 definePlugin({
     name: "PictureInPicture",
-    description: "Adds picture in picture to videos (next to the Download button)",
+    description: "Adds picture in picture to videos (next to the Download button).",
     tags: ["Media", "Utility"],
     authors: [Devs.Lumap],
     isVencord: true,

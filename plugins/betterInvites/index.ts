@@ -197,7 +197,7 @@ function enrichInviteMessage(msg: Record<string, any>): Record<string, any> | un
 
 definePlugin({
     name: "BetterInvites",
-    description: "See invites expiration date, view inviter profile and preview servers before joining by clicking the name",
+    description: "See invites expiration date, view inviter profile and preview servers before joining by clicking the name.",
     authors: [Devs.iamme, Devs.thororen],
     tags: ["Appearance", "Customisation", "Chat", "Servers"],
 

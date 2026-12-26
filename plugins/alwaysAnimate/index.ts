@@ -32,7 +32,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "AlwaysAnimate",
-    description: "Animates anything that can be animated",
+    description: "Animates anything that can be animated.",
     tags: ["Appearance", "Fun"],
     authors: [Devs.FieryFlames],
     isVencord: true,

@@ -76,7 +76,7 @@ function dmChannelOrUser(event: Pick<Equicord.UiClickEvent, "target" | "channelI
             const channel = ChannelStore.getChannel(event.channelId);
             if (isUserDmChannel(channel, event.userId)) return event.channelId;
         }
-        const direct = ChannelStore.getChannels().find(channel => isUserDmChannel(channel, event.userId!));
+        const direct = ChannelStore.getDMChannelFromUserId(event.userId);
         if (direct?.id) return String(direct.id);
         return String(event.userId);
     }
@@ -85,7 +85,7 @@ function dmChannelOrUser(event: Pick<Equicord.UiClickEvent, "target" | "channelI
         if (channel?.type === 1 || channel?.type === 3) return event.channelId;
     }
     if (event.userId) {
-        const direct = ChannelStore.getChannels().find(channel => isUserDmChannel(channel, event.userId!));
+        const direct = ChannelStore.getDMChannelFromUserId(event.userId);
         if (direct?.id) return String(direct.id);
         return String(event.userId);
     }

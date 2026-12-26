@@ -10,6 +10,7 @@ use rquickjs::context::EvalOptions;
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Object, Persistent, Runtime, Value as JsValue};
 use serde_json::{Value, json};
 
+use super::lazy;
 use super::prelude_bytecode::PreludeBytecode;
 use super::storage::{self, HistoryWriter};
 use super::{MetaEntry, Source, Task};
@@ -650,6 +651,20 @@ fn host<'js>(ctx: &Ctx<'js>, shared: &Rc<Shared>, name: &str) -> rquickjs::Resul
                 return Value::Bool(crate::plugin_api::notifications::card::focused()).to_string();
             }
             crate::api::state::query_json(&op, &arg1, &arg2)
+        })?,
+    )?;
+    host.set(
+        "storeGuild",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, id: String| {
+            crate::api::state::guild(&id)
+                .map(|guild| lazy::expose(&ctx, guild))
+                .transpose()
+        })?,
+    )?;
+    host.set(
+        "storeGuilds",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| {
+            lazy::expose_all(&ctx, &crate::api::state::guilds())
         })?,
     )?;
     let owner = name.to_owned();
@@ -1830,6 +1845,10 @@ impl Engine {
         let mut data = data;
         let mut changed = false;
         let mut listeners = self.listeners("before", event);
+        if listeners.is_empty() {
+            return Verdict::Pass;
+        }
+        let mut split = lazy::split(event, &data);
         if matches!(
             event,
             "MESSAGE_DELETE" | "MESSAGE_DELETE_BULK" | "equicord:local-message-delete"
@@ -1845,6 +1864,7 @@ impl Engine {
                 _ => 1,
             });
         }
+        let last = listeners.last().copied();
         for index in listeners {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -1852,10 +1872,17 @@ impl Engine {
             }
             let started = Instant::now();
             let name = self.loaded[index].plugin.name;
-            let result = self.call(index, left, |_, bridge| {
-                let value: JsValue = bridge.get::<_, Function>("before")?.call((event, data.as_str()))?;
+            let result = self.call(index, left, |ctx, bridge| {
+                let before: Function = bridge.get("before")?;
+                let value: JsValue = match &split {
+                    Some(object) => before.call((event, "", lazy::expose(ctx, object.clone())?))?,
+                    None => before.call((event, data.as_str()))?,
+                };
                 if value.as_bool() == Some(false) {
                     return Ok(Verdict::Drop);
+                }
+                if let Some(pieces) = value.as_array() {
+                    return lazy::join(&data, pieces).map(Verdict::Replace);
                 }
                 match value.as_string() {
                     Some(text) => Ok(Verdict::Replace(text.to_string()?)),
@@ -1867,6 +1894,7 @@ impl Engine {
                 Some(Verdict::Drop) => return Verdict::Drop,
                 Some(Verdict::Replace(next)) => {
                     data = next;
+                    split = (Some(index) != last).then(|| lazy::split(event, &data)).flatten();
                     changed = true;
                 }
                 Some(Verdict::Pass) | None => {}
@@ -1966,6 +1994,7 @@ impl Engine {
             }
             Task::After { event, data } => {
                 let listeners = self.listeners("after", &event);
+                let mut split = None;
                 // READY can take most of the input deadline per plugin. A queued reload may
                 // remove or reorder listeners, so keep the original owners across yields.
                 let owners = (high.is_some() && matches!(event.as_str(), "READY" | "READY_SUPPLEMENTAL"))
@@ -1988,20 +2017,22 @@ impl Engine {
                     }
                     let started = Instant::now();
                     let name = self.loaded[index].plugin.name;
-                    self.call(index, TASK_LIMIT, |_, bridge| {
-                        // Avoid copying the session into QuickJS for plugins that only need the signal.
-                        let payload = if matches!(event.as_str(), "READY" | "READY_SUPPLEMENTAL")
+                    self.call(index, TASK_LIMIT, |ctx, bridge| {
+                        let after: Function = bridge.get("after")?;
+                        // Avoid splitting the session for plugins that only need the signal.
+                        if matches!(event.as_str(), "READY" | "READY_SUPPLEMENTAL")
                             && !bridge
                                 .get::<_, Function>("needsReadyData")?
                                 .call::<_, bool>((event.as_str(),))?
                         {
-                            ""
-                        } else {
-                            data.as_str()
-                        };
-                        bridge
-                            .get::<_, Function>("after")?
-                            .call::<_, ()>((event.as_str(), payload))
+                            return after.call::<_, ()>((event.as_str(), ""));
+                        }
+                        match split.get_or_insert_with(|| lazy::split(&event, &data)) {
+                            Some(object) => {
+                                after.call::<_, ()>((event.as_str(), "", lazy::expose(ctx, object.clone())?))
+                            }
+                            None => after.call::<_, ()>((event.as_str(), data.as_str())),
+                        }
                     });
                     self.report_latency(&event, name, started.elapsed());
                 }

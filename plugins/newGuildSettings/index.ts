@@ -117,7 +117,7 @@ const guildContextMenuPatch: NavContextMenuPatchCallback = (children, { guildId 
 
 definePlugin({
     name: "NewGuildSettings",
-    description: "Automatically mute new servers and change various other settings upon joining",
+    description: "Automatically mute new servers and change various other settings upon joining.",
     authors: [Devs.Glitch, Devs.Nuckyz, Devs.carince, Devs.Mopi, Devs.GabiRP],
     isVencord: true,
     isModified: true,

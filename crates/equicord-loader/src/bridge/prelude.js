@@ -64,6 +64,64 @@
         }
     };
 
+    // The long fields of a split object are parsed when a plugin first reads them.
+    const splits = new WeakMap();
+    const unfold = split => {
+        const object = JSON.parse(split.short);
+        const unread = new Map();
+        for (let at = 0; at < split.long.length; at += 3) {
+            const [key, start, end] = split.long.slice(at, at + 3);
+            const keep = value => {
+                unread.delete(key);
+                Object.defineProperty(object, key, { value, writable: true, enumerable: true, configurable: true });
+            };
+            Object.defineProperty(object, key, {
+                enumerable: true,
+                configurable: true,
+                get() {
+                    const field = split.read(key);
+                    const value = typeof field === "string" ? JSON.parse(field) : field.map(unfold);
+                    keep(value);
+                    return value;
+                },
+                set: keep,
+            });
+            unread.set(key, [start, end]);
+        }
+        splits.set(object, { text: split.text, unread });
+        return object;
+    };
+    // JSON.stringify in pieces: text, or the span of a field nobody read.
+    const fold = (value, text) => {
+        const pieces = [""];
+        const write = json => {
+            if (typeof pieces.at(-1) === "string") pieces[pieces.length - 1] += json;
+            else pieces.push(json);
+        };
+        const visit = (value, depth) => {
+            const split = splits.get(value);
+            const known = split?.text === text;
+            const list = Array.isArray(value);
+            if (!known && !(list && value.some(item => splits.has(item))) && !(depth === 0 && typeof value === "object" && value && !list)) {
+                return write(JSON.stringify(value) ?? "null");
+            }
+            write(list ? "[" : "{");
+            let first = true;
+            for (const key of list ? value.keys() : Object.keys(value)) {
+                const span = known && Object.getOwnPropertyDescriptor(value, key).get && split.unread.get(key);
+                const field = span ? undefined : value[key];
+                if (!list && !span && (field === undefined || typeof field === "function")) continue;
+                write((first ? "" : ",") + (list ? "" : JSON.stringify(key) + ":"));
+                first = false;
+                if (span) pieces.push(...span);
+                else visit(field, depth + 1);
+            }
+            write(list ? "]" : "}");
+        };
+        visit(value, 0);
+        return pieces;
+    };
+
     const listen = (kind, signal = false) => (event, handler) => {
         if (typeof event !== "string" || typeof handler !== "function") throw new TypeError("expected an event name and a function");
         const map = handlers[kind];
@@ -1060,16 +1118,23 @@
         me: () => queryStore("me"),
         status: () => queryStore("status") ?? { status: "online", activities: [] },
         user: id => queryStore("user", String(id)),
-        guild: id => queryStore("guild", String(id)),
-        guilds: () => queryStore("guilds") ?? [],
+        guild(id) {
+            const split = host.storeGuild(String(id));
+            return split ? unfold(split) : undefined;
+        },
+        guilds: () => host.storeGuilds().map(unfold),
+        member: (guildId, userId) => queryStore("member", String(guildId), String(userId)),
         channel: id => queryStore("channel", String(id)),
         channels: guildId => queryStore("channels", guildId ? String(guildId) : "") ?? [],
+        privateChannels: () => queryStore("privateChannels") ?? [],
+        dmChannel: userId => queryStore("dmChannel", String(userId)),
         activeChannelId: () => queryStore("activeChannelId") ?? null,
         windowFocused: () => queryStore("windowFocused") ?? true,
         relationship: userId => queryStore("relationship", String(userId)),
         friends: () => queryStore("relationships", "1") ?? [],
         blocked: () => queryStore("relationships", "2") ?? [],
         voiceState: userId => queryStore("voiceState", String(userId)),
+        voiceStates: () => queryStore("voiceStates") ?? [],
         voiceChannelUsers: channelId => queryStore("voiceChannelUsers", String(channelId)) ?? [],
         presence: userId => queryStore("presence", String(userId)),
         messages: (channelId, limit = 50) => queryStore("messages", String(channelId), String(limit)) ?? [],
@@ -3294,8 +3359,8 @@
             decorationAnswers.clear();
             decoratorsListening = false;
         },
-        before(event, json) {
-            let value = JSON.parse(json);
+        before(event, json, split) {
+            let value = split ? unfold(split) : JSON.parse(json);
             let changed = false;
             const wildcard = event.startsWith("equicord:out:")
                 ? (event === "equicord:out:*" ? [] : handlers.before.get("equicord:out:*") ?? [])
@@ -3311,19 +3376,20 @@
                     changed = true;
                 }
             }
-            return changed ? JSON.stringify(value) : undefined;
+            if (!changed) return undefined;
+            return split ? fold(value, split.text) : JSON.stringify(value);
         },
         needsReadyData(event) {
             if (handlers.after.has("*")) return true;
             for (const entry of handlers.after.get(event) ?? []) if (!entry.signal) return true;
             return false;
         },
-        after(event, json) {
+        after(event, json, split) {
             const wildcard = event.startsWith("equicord:out:")
                 ? (event === "equicord:out:*" ? [] : handlers.after.get("equicord:out:*") ?? [])
                 : (event.startsWith("equicord:") ? [] : handlers.after.get("*") ?? []);
             const listed = [...handlers.after.get(event) ?? [], ...wildcard];
-            for (const { handler, signal } of listed) guard(event, () => signal ? handler() : handler(JSON.parse(json), event));
+            for (const { handler, signal } of listed) guard(event, () => signal ? handler() : handler(split ? unfold(split) : JSON.parse(json), event));
         },
         timer(id) {
             const timer = timers.get(id);

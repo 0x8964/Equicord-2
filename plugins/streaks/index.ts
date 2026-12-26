@@ -91,10 +91,6 @@ function dmRecipient(channel: Record<string, any> | undefined): string | undefin
     return typeof first === "string" ? first : first?.id;
 }
 
-function dmChannelFor(userId: string) {
-    return ChannelStore.getChannels().find(c => c?.type === 1 && dmRecipient(c) === userId);
-}
-
 function setStreak(recipientId: string, streak: RemoteStreak) {
     streaks = { ...streaks, [recipientId]: streak };
     refreshMemberListDecorators(recipientId);
@@ -256,7 +252,7 @@ async function backfillRecentActivity() {
     for (const streak of Object.values(streaks)) {
         const meIsA = streak.user_a_id === me;
         const recipientId = meIsA ? streak.user_b_id : streak.user_a_id;
-        const channel = dmChannelFor(recipientId);
+        const channel = ChannelStore.getDMChannelFromUserId(recipientId);
         if (!channel) continue;
 
         const timezoneA = streak.timezone_a || (meIsA ? localTimezone : streak.timezone_b) || localTimezone;

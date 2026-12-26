@@ -60,6 +60,12 @@ impl Rig {
         answer.try_recv().ok()
     }
 
+    /// Connects like the live loader, which fills the stores before the plugins hear about it.
+    fn ready(&mut self, data: &str) {
+        crate::api::state::ingest("READY", data);
+        self.after("READY", data);
+    }
+
     fn after(&mut self, event: &str, data: &str) {
         self.engine.handle(Task::After {
             event: event.to_owned(),
@@ -322,6 +328,127 @@ fn before_handlers_chain_across_plugins_and_stop_when_disabled() {
     settings_model::set("plugins.TestFirst.enabled", true);
     rig.engine.handle(Task::Setting("plugins.TestFirst.enabled".to_owned()));
     assert!(matches!(rig.before("TEST", r#"{"n":1}"#), Some(Verdict::Replace(json)) if json == r#"{"n":20}"#));
+}
+
+fn large_session() -> Value {
+    let guild = |id: &str| {
+        json!({
+            "id": id, "name": format!("a \"quoted\" é {id}"), "features": [],
+            "roles": (0..400).map(|n| json!({ "id": n.to_string(), "name": "role", "color": n })).collect::<Vec<_>>(),
+            "members": (0..400).map(|n| json!({ "user": { "id": n.to_string() }, "roles": [n.to_string()] })).collect::<Vec<_>>(),
+        })
+    };
+    json!({
+        "user": { "id": "1", "username": "nobody", "premium_type": 0 },
+        "guilds": [guild("55"), guild("56"), guild("57")],
+        "users": (0..400).map(|n| json!({ "id": n.to_string(), "username": "nobody" })).collect::<Vec<_>>(),
+        "session_id": "x",
+    })
+}
+
+#[test]
+fn a_change_to_a_large_event_keeps_every_field_the_plugin_did_not_touch() {
+    let session = large_session();
+    let mut short = session.clone();
+    short["user"]["premium_type"] = json!(2);
+    let mut nested = session.clone();
+    nested["guilds"][1]["roles"][3]["name"] = json!("changed");
+    nested["guilds"][2].as_object_mut().unwrap().remove("members");
+    let mut listed = session.clone();
+    listed["guilds"].as_array_mut().unwrap().remove(0);
+    let mut spread = session.clone();
+    spread["added"] = json!([1, null]);
+    let mut replaced = session.clone();
+    replaced["users"] = json!([]);
+    replaced["guilds"][0]["roles"] = json!([]);
+    for (index, (body, expected)) in [
+        ("d.user.premium_type = 2; return d;", &short),
+        (
+            "d.guilds[1].roles[3].name = 'changed'; delete d.guilds[2].members; return d;",
+            &nested,
+        ),
+        ("d.guilds = d.guilds.filter(g => g.id !== '55'); return d;", &listed),
+        ("return { ...d, added: [1, undefined], gone: undefined };", &spread),
+        (
+            "delete d.users; d.users = []; d.guilds[0].roles = []; return d;",
+            &replaced,
+        ),
+        ("return JSON.parse(JSON.stringify(d));", &session),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut rig = Rig::new();
+        rig.load(
+            &format!("TestSplit{index}"),
+            &format!("equicord.definePlugin({{ gatewayBefore: {{ READY(d) {{ {body} }} }} }})"),
+        );
+        let Some(Verdict::Replace(out)) = rig.before("READY", &session.to_string()) else {
+            panic!("no replacement for: {body}");
+        };
+        assert_eq!(&serde_json::from_str::<Value>(&out).unwrap(), expected, "{body}");
+    }
+}
+
+#[test]
+fn a_large_event_changed_by_one_plugin_reaches_the_next_one_changed() {
+    let mut rig = Rig::new();
+    rig.load(
+        "TestLargeFirst",
+        "equicord.definePlugin({ gatewayBefore: { READY(d) { d.guilds[0].roles = [{ id: 'mine' }]; return d; } } })",
+    );
+    rig.load(
+        "TestLargeSecond",
+        "equicord.definePlugin({ gatewayBefore: { READY(d) { d.seen = d.guilds[0].roles[0].id; return d; } } })",
+    );
+    let Some(Verdict::Replace(out)) = rig.before("READY", &large_session().to_string()) else {
+        panic!("expected a replacement");
+    };
+    let out: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out["seen"], "mine");
+    assert_eq!(out["guilds"][1], large_session()["guilds"][1]);
+}
+
+#[test]
+fn stores_read_a_large_guild_like_a_plain_object_and_find_single_members() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let mut session = large_session();
+    session["private_channels"] =
+        json!([{ "id": "42", "type": 1, "recipients": [{ "id": "7", "username": "nobody" }] }]);
+    session["guilds"][0]["channels"] = json!([{ "id": "43", "type": 0 }]);
+    crate::api::state::ingest("READY", &session.to_string());
+    rig.load(
+        "TestStores",
+        r#"
+        const guild = equicord.stores.guild("55");
+        const copy = { ...guild };
+        guild.members = [];
+        equicord.storage.set("seen", {
+            name: guild.name,
+            roles: copy.roles.length,
+            members: [copy.members.length, guild.members.length],
+            keys: Object.keys(guild).includes("roles") && "emojis" in guild,
+            text: JSON.parse(JSON.stringify(equicord.stores.guild("56"))).roles.length,
+            guilds: equicord.stores.guilds().map(g => g.id).sort(),
+            member: equicord.stores.member("55", "7"),
+            missing: [equicord.stores.member("55", "9999"), equicord.stores.guild("9"), equicord.stores.member("9", "7")].map(v => v === undefined),
+            dms: equicord.stores.privateChannels().map(c => c.id),
+        });
+        equicord.definePlugin({});
+        "#,
+    );
+    let seen = &rig.storage("TestStores")["seen"];
+    assert_eq!(seen["name"], "a \"quoted\" é 55");
+    assert_eq!(seen["roles"], 400);
+    assert_eq!(seen["members"], json!([200, 0]));
+    assert_eq!(seen["keys"], true);
+    assert_eq!(seen["text"], 400);
+    assert_eq!(seen["guilds"], json!(["55", "56", "57"]));
+    assert_eq!(seen["member"], json!({ "user": { "id": "7" }, "roles": ["7"] }));
+    assert_eq!(seen["missing"], json!([true, true, true]));
+    assert_eq!(seen["dms"], json!(["42"]));
+    crate::api::state::reset();
 }
 
 #[test]
@@ -2218,11 +2345,10 @@ fn split_large_messages_splits_on_boundaries_and_respects_slowmode() {
     settings_model::put("plugins.SplitLargeMessages.splitMode", json!("newlines"));
     settings_model::set("plugins.SplitLargeMessages.splitInSlowmode", false);
     rig.builtin("SplitLargeMessages");
-    rig.after(
-        "READY",
+    rig.ready(
         &json!({
             "user": { "id": "100", "premium_type": 0 },
-            "guilds": [{ "channels": [{ "id": "slow", "rate_limit_per_user": 10 }] }]
+            "guilds": [{ "id": "g1", "channels": [{ "id": "slow", "rate_limit_per_user": 10 }] }]
         })
         .to_string(),
     );
@@ -2306,8 +2432,7 @@ fn ping_notifications_bypass_status_and_toast_notifications_route_toasts() {
 
     // PingNotifications
     rig.builtin("PingNotifications");
-    rig.after(
-        "READY",
+    rig.ready(
         &json!({
             "user": { "id": "100" },
             "sessions": [{ "status": "online" }],
@@ -3450,8 +3575,7 @@ fn no_reply_mention_and_invite_defaults_mutate_rest_requests() {
     settings_model::put("plugins.NoReplyMention.roleList", json!("900"));
     settings_model::put("plugins.NoReplyMention.shouldPingListed", json!(true));
     rig.builtin("NoReplyMention");
-    rig.after(
-        "READY",
+    rig.ready(
         &json!({
             "guilds": [{ "id": "g1", "members": [{ "user": { "id": "300" }, "roles": ["900"] }] }]
         })
@@ -4206,10 +4330,8 @@ fn moyai_vc_narrator_exit_sounds_and_hop_on_drive_os_natives() {
 
     // VcNarrator: join/leave/move/mute + UI test button
     rig.builtin("VcNarrator");
-    rig.after(
-        "READY",
-        r#"{"user":{"id":"100","username":"Me"},"guilds":[{"channels":[{"id":"vc1","name":"General"},{"id":"vc2","name":"Gaming"}],"members":[{"user":{"id":"200","username":"Alice"}}]}]}"#,
-    );
+    let ready = r#"{"user":{"id":"100","username":"Me"},"users":[{"id":"200","username":"Alice"}],"guilds":[{"id":"g1","channels":[{"id":"vc1","type":2,"name":"General"},{"id":"vc2","type":2,"name":"Gaming"}]}]}"#;
+    rig.ready(ready);
     rig.after(
         "VOICE_STATE_UPDATE",
         r#"{"user_id":"100","channel_id":"vc1","self_mute":false,"self_deaf":false}"#,
@@ -4383,6 +4505,10 @@ fn message_fetch_timer_in_role_save_favorite_gifs_and_song_link() {
 
     // InRole
     TOASTS.lock().unwrap().clear();
+    crate::api::state::ingest(
+        "CHANNEL_CREATE",
+        r#"{"id":"1","guild_id":"g1","type":0,"name":"general"}"#,
+    );
     rig.builtin("InRole");
     rig.after(
         "READY",
@@ -4503,8 +4629,7 @@ fn invisible_chat_fake_nitro_message_link_embeds_valid_user_valid_reply_and_show
 
     // FakeNitro: rewrites external & animated emojis on send, stickers on REST POST
     rig.builtin("FakeNitro");
-    rig.after(
-        "READY",
+    rig.ready(
         r#"{"user":{"id":"100","premium_type":0},"guilds":[{"id":"g1","channels":[{"id":"1"}],"emojis":[{"id":"111","name":"local"}],"stickers":[{"id":"999","name":"Wave"}]},{"id":"g2","stickers":[{"id":"888","name":"External"}]}]}"#,
     );
     let sent = rig.send("hi <:local:111> <:ext:222> <a:spin:333>");
@@ -4856,10 +4981,9 @@ fn rest_and_command_batch3_stop_auto_unread_status_presets_read_all_unsuppress_p
     rest.lock().unwrap().clear();
     rig.builtin("PauseInvitesForever");
     crate::api::state::ingest("USER_UPDATE", r#"{"id":"100"}"#);
-    crate::api::state::ingest("GUILD_CREATE", r#"{"id":"g1","owner_id":"100"}"#);
-    rig.after(
-        "READY",
-        r#"{"guilds":[{"id":"g1","features":["COMMUNITY"],"channels":[{"id":"1"}]}]}"#,
+    crate::api::state::ingest(
+        "GUILD_CREATE",
+        r#"{"id":"g1","owner_id":"100","features":["COMMUNITY"]}"#,
     );
     rig.click(
         "context_menu",
@@ -8227,6 +8351,58 @@ fn batch9_server_profile_tone_color_and_quote_plugins() {
             .any(|s| s["id"] == "wiggly-text-keyframes")
     );
 
+    crate::api::state::reset();
+}
+
+#[test]
+fn online_friend_and_voice_counts_follow_presence_and_voice_updates() {
+    fn tooltip(owner: &str) -> Value {
+        crate::plugin_api::extensions::all_entries()
+            .into_iter()
+            .find(|entry| entry.owner == owner)
+            .map(|entry| entry.meta["tooltip"].clone())
+            .unwrap()
+    }
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    rig.builtin("ServerListIndicators");
+    rig.builtin("MemberCount");
+    rig.ready(
+        &json!({
+            "user": { "id": "1", "username": "nobody" },
+            "relationships": [{ "id": "848339671629299742", "type": 1, "user": { "id": "848339671629299742", "username": "thororen" } }],
+            "guilds": [{
+                "id": "g1", "name": "Lab", "owner_id": "1", "member_count": 2, "roles": [],
+                "channels": [{ "id": "vc1", "type": 2, "name": "voice" }]
+            }]
+        })
+        .to_string(),
+    );
+    rig.pump();
+    assert_eq!(tooltip("ServerListIndicators"), "0 Friends");
+    assert_eq!(tooltip("MemberCount"), "? online · 2 members");
+
+    let mut live = |event: &str, data: &str| {
+        crate::api::state::ingest(event, data);
+        rig.after(event, data);
+        rig.pump();
+    };
+    live(
+        "VOICE_STATE_UPDATE",
+        r#"{"user_id":"848339671629299742","guild_id":"g1","channel_id":"vc1"}"#,
+    );
+    assert_eq!(tooltip("MemberCount"), "? online · 2 members · 1 in voice");
+    for (id, status, expected) in [
+        ("848339671629299742", "idle", "1 Friends"),
+        ("1", "online", "1 Friends"),
+        ("848339671629299742", "offline", "0 Friends"),
+    ] {
+        live(
+            "PRESENCE_UPDATE",
+            &json!({ "user": { "id": id }, "status": status }).to_string(),
+        );
+        assert_eq!(tooltip("ServerListIndicators"), expected);
+    }
     crate::api::state::reset();
 }
 

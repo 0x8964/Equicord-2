@@ -4,7 +4,7 @@ import definePlugin, { OptionType } from "@utils/types";
 
 definePlugin({
     name: "AutoZipper",
-    description: "Automatically zips specified file types and folders before uploading to Discord",
+    description: "Automatically zips specified file types and folders before uploading to Discord.",
     tags: ["Chat", "Organisation"],
     authors: [EquicordDevs.SSnowly],
     settings: definePluginSettings({

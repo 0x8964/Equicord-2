@@ -115,7 +115,7 @@ const imageContextMenuPatch: NavContextMenuPatchCallback = (children, context) =
 
 definePlugin({
     name: "ReverseImageSearch",
-    description: "Adds ImageSearch to image context menus",
+    description: "Adds ImageSearch to image context menus.",
     authors: [Devs.Ven, Devs.Nuckyz],
     isVencord: true,
     tags: ["Media", "Utility"],

@@ -132,26 +132,8 @@ let selfStatus = "online";
 let streamerModeEnabled = false;
 let activeToastExpiries: number[] = [];
 const friends = new Set<string>();
-const channels = new Map<string, ChannelInfo>();
 const guildSettings = new Map<string, GuildNotifSettings>();
 const dmMutedChannels = new Set<string>();
-
-function recordChannel(ch: Record<string, any>, guildId?: string): void {
-    if (!ch || typeof ch.id !== "string") return;
-    const recipients = Array.isArray(ch.recipients)
-        ? ch.recipients
-            .map((r: any) => (typeof r?.username === "string" ? r.username : null))
-            .filter((u: string | null): u is string => Boolean(u))
-        : undefined;
-    channels.set(ch.id, {
-        id: ch.id,
-        name: typeof ch.name === "string" ? ch.name : undefined,
-        type: typeof ch.type === "number" ? ch.type : 0,
-        guildId: typeof ch.guild_id === "string" ? ch.guild_id : guildId,
-        parentId: typeof ch.parent_id === "string" ? ch.parent_id : undefined,
-        recipients,
-    });
-}
 
 function recordGuildSettings(entry: Record<string, any>): void {
     if (!entry) return;
@@ -226,9 +208,6 @@ definePlugin({
             const id = f?.id ?? f?.user?.id;
             if (typeof id === "string") friends.add(id);
         }
-        for (const ch of ChannelStore.getChannels()) {
-            recordChannel(ch);
-        }
     },
 
     stop() {
@@ -239,7 +218,6 @@ definePlugin({
         streamerModeEnabled = false;
         activeToastExpiries = [];
         friends.clear();
-        channels.clear();
         guildSettings.clear();
         dmMutedChannels.clear();
     },
@@ -255,16 +233,6 @@ definePlugin({
                 for (const rel of data.relationships) {
                     const id = rel?.id ?? rel?.user?.id;
                     if (typeof id === "string" && rel.type === 1) friends.add(id);
-                }
-            }
-            if (Array.isArray(data?.private_channels)) {
-                for (const ch of data.private_channels) recordChannel(ch);
-            }
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
-                    if (Array.isArray(g?.channels)) {
-                        for (const ch of g.channels) recordChannel(ch, g.id);
-                    }
                 }
             }
             const ugs = data?.user_guild_settings?.entries ?? data?.user_guild_settings;
@@ -288,22 +256,8 @@ definePlugin({
             const id = rel?.id ?? rel?.user?.id;
             if (typeof id === "string") friends.delete(id);
         },
-        CHANNEL_CREATE(ch: Record<string, any>) {
-            recordChannel(ch);
-        },
-        CHANNEL_UPDATE(ch: Record<string, any>) {
-            recordChannel(ch);
-        },
         CHANNEL_DELETE(ch: Record<string, any>) {
-            if (typeof ch?.id === "string") {
-                channels.delete(ch.id);
-                dmMutedChannels.delete(ch.id);
-            }
-        },
-        GUILD_CREATE(g: { id?: string; channels?: Record<string, any>[] }) {
-            if (Array.isArray(g?.channels)) {
-                for (const ch of g.channels) recordChannel(ch, g.id);
-            }
+            if (typeof ch?.id === "string") dmMutedChannels.delete(ch.id);
         },
         GUILD_DELETE(g: { id?: string }) {
             if (typeof g?.id === "string") guildSettings.delete(g.id);
@@ -326,7 +280,7 @@ definePlugin({
             if (settings.store.disableInStreamerMode && (streamerModeEnabled || Boolean(getUserSetting("streamer_mode", false)))) return;
 
             const cachedStoreCh = ChannelStore.getChannel(msg.channel_id);
-            const ch: ChannelInfo = channels.get(msg.channel_id) ?? (cachedStoreCh
+            const ch: ChannelInfo = cachedStoreCh
                 ? {
                     id: msg.channel_id,
                     name: typeof cachedStoreCh.name === "string" ? cachedStoreCh.name : undefined,
@@ -343,7 +297,7 @@ definePlugin({
                     id: msg.channel_id,
                     type: msg.guild_id ? 0 : 1,
                     guildId: typeof msg.guild_id === "string" ? msg.guild_id : undefined,
-                });
+                };
 
             if (ch.guildId) {
                 if (!shouldNotifyForGuildMessage(msg, ch, currentSelfId)) return;

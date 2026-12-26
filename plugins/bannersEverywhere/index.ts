@@ -39,7 +39,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "BannersEverywhere",
-    description: "Displays banners in the member list ",
+    description: "Displays banners in the member list .",
     tags: ["Appearance", "Customisation"],
     authors: [Devs.ImLvna, Devs.AutumnVN],
     settings,

@@ -127,7 +127,7 @@ function formatRoleColor(role: Record<string, any>): string | null {
 
 definePlugin({
     name: "BetterRoleContext",
-    description: "Adds options to copy role color / edit role / view role icon when right clicking roles in the user profile or in the member list",
+    description: "Adds options to copy role color / edit role / view role icon when right clicking roles in the user profile or in the member list.",
     tags: ["Roles", "Appearance"],
     authors: [Devs.Ven, Devs.goodbee, Devs.nightmaresan],
     isVencord: true,

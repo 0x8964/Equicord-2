@@ -27,7 +27,7 @@ function unindentIncoming(message: Record<string, any>) {
 
 definePlugin({
     name: "Unindent",
-    description: "Trims leading indentation from codeblocks",
+    description: "Trims leading indentation from codeblocks.",
     authors: [Devs.Ven],
     isVencord: true,
     tags: ["Chat", "Utility"],

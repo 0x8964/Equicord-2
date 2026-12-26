@@ -22,7 +22,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "MessageNotifier",
-    description: "Get toasts for when chosen users send a message",
+    description: "Get toasts for when chosen users send a message.",
     authors: [EquicordDevs.cassie, EquicordDevs.mochienya],
     tags: ["Chat", "Notifications"],
     settings,

@@ -67,7 +67,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "BetterFolders",
-    description: "Shows server folders on dedicated sidebar and adds folder related improvements",
+    description: "Shows server folders on dedicated sidebar and adds folder related improvements.",
     tags: ["Organisation", "Servers", "Appearance"],
     authors: [Devs.juby, Devs.AutumnVN, Devs.Nuckyz],
     isVencord: true,

@@ -98,7 +98,7 @@ function syncSlots(override?: { showIcon?: boolean; contextMenu?: boolean; }) {
 
 definePlugin({
     name: "Signature",
-    description: "Automated fingerprint/end text",
+    description: "Automated fingerprint/end text.",
     authors: [Devs.Ven, Devs.Rini, Devs.ImBanana, EquicordDevs.KrystalSkull],
     tags: ["Appearance", "Chat"],
     settings,

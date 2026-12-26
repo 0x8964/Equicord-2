@@ -1335,10 +1335,17 @@ declare const equicord: {
         me(): Record<string, any> | undefined;
         status(): { status: string; activities: any[]; };
         user(id: string): Record<string, any> | undefined;
+        /** Long fields like roles, emojis and members are parsed when they are first read. */
         guild(id: string): Record<string, any> | undefined;
         guilds(): Record<string, any>[];
+        /** One member, without parsing the others. */
+        member(guildId: string, userId: string): Record<string, any> | undefined;
         channel(id: string): Record<string, any> | undefined;
+        /** Every known channel without a guildId, which can be thousands. */
         channels(guildId?: string): Record<string, any>[];
+        privateChannels(): Record<string, any>[];
+        /** The direct message channel with a user. */
+        dmChannel(userId: string): Record<string, any> | undefined;
         activeChannelId(): string | null;
         /** Whether a Phoenix window is in the foreground. Always true off Windows for now. */
         windowFocused(): boolean;
@@ -1346,6 +1353,7 @@ declare const equicord: {
         friends(): Record<string, any>[];
         blocked(): Record<string, any>[];
         voiceState(userId: string): Record<string, any> | undefined;
+        voiceStates(): Record<string, any>[];
         voiceChannelUsers(channelId: string): Record<string, any>[];
         presence(userId: string): Record<string, any> | undefined;
         messages(channelId: string, limit?: number): Record<string, any>[];

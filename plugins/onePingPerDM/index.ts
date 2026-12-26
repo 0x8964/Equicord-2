@@ -61,7 +61,7 @@ function playNotificationIfForced(): void {
 function hydrateFromStores(): void {
     const me = UserStore.getCurrentUser();
     if (typeof me?.id === "string") selfId = me.id;
-    for (const ch of ChannelStore.getChannels()) {
+    for (const ch of ChannelStore.getPrivateChannels()) {
         if (typeof ch?.id === "string" && (ch.type === 1 || ch.type === 3)) {
             dmTypes.set(ch.id, ch.type);
         }
@@ -70,7 +70,7 @@ function hydrateFromStores(): void {
 
 definePlugin({
     name: "OnePingPerDM",
-    description: "If unread messages are sent by a user in DMs multiple times, you'll only receive one audio ping. Read the messages to reset the limit",
+    description: "If unread messages are sent by a user in DMs multiple times, you'll only receive one audio ping. Read the messages to reset the limit.",
     authors: [Devs.ProffDea],
     isVencord: true,
     isModified: true,

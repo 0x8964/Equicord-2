@@ -26,7 +26,7 @@ function snowflakeOrder(value: unknown): bigint {
 }
 
 function findMutualGroupDMs(userId: string): Record<string, any>[] {
-    return ChannelStore.getChannels()
+    return ChannelStore.getPrivateChannels()
         .filter(channel => channel.type === 3 && recipientIds(channel).includes(userId))
         .sort((a, b) => {
             const bi = snowflakeOrder(b.last_message_id ?? b.id);
@@ -84,7 +84,7 @@ function showMutualGroups(event: Equicord.UiClickEvent): void {
 
 definePlugin({
     name: "MutualGroupDMs",
-    description: "Shows mutual group dms in profiles",
+    description: "Shows mutual group dms in profiles.",
     tags: ["Friends", "Appearance"],
     authors: [Devs.amia],
     isVencord: true,

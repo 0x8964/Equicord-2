@@ -2,7 +2,6 @@ import { ChannelStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import definePlugin from "@utils/types";
 
-const channelGuild = new Map<string, string>();
 const dmRecipients = new Map<string, Set<string>>();
 const guildMembers = new Map<string, Set<string>>();
 const channelSpeakers = new Map<string, Set<string>>();
@@ -17,10 +16,8 @@ function addToSet(map: Map<string, Set<string>>, key: string, value: string): vo
     set.add(value);
 }
 
-function recordChannel(ch: Record<string, any>, guildId?: string): void {
+function recordChannel(ch: Record<string, any>): void {
     if (!ch || typeof ch.id !== "string") return;
-    const gid = typeof ch.guild_id === "string" ? ch.guild_id : guildId;
-    if (gid) channelGuild.set(ch.id, gid);
     if (Array.isArray(ch.recipients)) {
         for (const r of ch.recipients) {
             const id = typeof r === "string" ? r : r?.id;
@@ -36,9 +33,6 @@ function recordChannel(ch: Record<string, any>, guildId?: string): void {
 
 function recordGuild(g: Record<string, any>): void {
     if (!g || typeof g.id !== "string") return;
-    if (Array.isArray(g.channels)) {
-        for (const ch of g.channels) recordChannel(ch, g.id);
-    }
     if (Array.isArray(g.members)) {
         for (const m of g.members) {
             const uid = m?.user?.id ?? m?.user_id;
@@ -49,7 +43,7 @@ function recordGuild(g: Record<string, any>): void {
 
 function pickRandomUser(channelId: string): string | null {
     const ch = ChannelStore.getChannel(channelId);
-    const guildId = channelGuild.get(channelId) ?? (typeof ch?.guild_id === "string" ? ch.guild_id : undefined);
+    const guildId = typeof ch?.guild_id === "string" ? ch.guild_id : undefined;
     const poolSet = new Set<string>();
 
     if (guildId) {
@@ -105,7 +99,7 @@ function pickRandomUser(channelId: string): string | null {
 
 definePlugin({
     name: "AtSomeone",
-    description: "Mention someone randomly",
+    description: "Mention someone randomly.",
     authors: [Devs.Joona],
     tags: ["Chat", "Fun"],
 
@@ -113,11 +107,10 @@ definePlugin({
         const me = UserStore.getCurrentUser();
         if (typeof me?.id === "string") selfId = me.id;
         for (const g of GuildStore.getGuilds()) recordGuild(g);
-        for (const ch of ChannelStore.getChannels()) recordChannel(ch);
+        for (const ch of ChannelStore.getPrivateChannels()) recordChannel(ch);
     },
 
     stop() {
-        channelGuild.clear();
         dmRecipients.clear();
         guildMembers.clear();
         channelSpeakers.clear();
@@ -153,7 +146,6 @@ definePlugin({
         },
         CHANNEL_DELETE(ch: { id?: string; }) {
             if (typeof ch?.id === "string") {
-                channelGuild.delete(ch.id);
                 dmRecipients.delete(ch.id);
                 channelSpeakers.delete(ch.id);
             }
@@ -179,7 +171,6 @@ definePlugin({
             if (typeof msg?.channel_id !== "string" || typeof msg?.author?.id !== "string") return;
             addToSet(channelSpeakers, msg.channel_id, msg.author.id);
             if (typeof msg.guild_id === "string") {
-                channelGuild.set(msg.channel_id, msg.guild_id);
                 addToSet(guildMembers, msg.guild_id, msg.author.id);
             }
         },

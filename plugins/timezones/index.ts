@@ -2,7 +2,7 @@ import * as DataStore from "@api/DataStore";
 import { showNotification } from "@api/Notifications";
 import { addProfileSection } from "@api/ProfileSections";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, UserStore } from "@api/Stores";
+import { UserStore } from "@api/Stores";
 import { copyToClipboard, readClipboard } from "@utils/clipboard";
 import { Devs } from "@utils/constants";
 import { log } from "@utils/Logger";
@@ -420,7 +420,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "Timezones",
-    description: "Shows the local time of users in profiles and message headers",
+    description: "Shows the local time of users in profiles and message headers.",
     tags: ["Appearance", "Chat", "Utility"],
     authors: [Devs.Aria, Devs.creations],
     settings,

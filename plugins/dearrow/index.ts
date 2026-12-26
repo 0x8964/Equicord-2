@@ -281,7 +281,7 @@ function applyDearrow(msg: Record<string, any>): boolean {
 
 definePlugin({
     name: "Dearrow",
-    description: "Makes YouTube embed titles and thumbnails less sensationalist, powered by Dearrow",
+    description: "Makes YouTube embed titles and thumbnails less sensationalist, powered by Dearrow.",
     tags: ["Media", "Utility"],
     authors: [Devs.Ven],
     isVencord: true,

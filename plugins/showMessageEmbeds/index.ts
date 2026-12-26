@@ -176,7 +176,7 @@ function onEmbedAction(mode: "show" | "remove") {
 
 definePlugin({
     name: "ShowMessageEmbeds",
-    description: "Adds a context menu option to show embeds for links that don't have one",
+    description: "Adds a context menu option to show embeds for links that don't have one.",
     tags: ["Appearance", "Chat"],
     authors: [EquicordDevs.Suffocate],
 

@@ -89,7 +89,7 @@ function stripMessageThemes(msg: Record<string, any> | undefined): boolean {
 
 definePlugin({
     name: "NoProfileThemes",
-    description: "Completely removes Nitro profile themes from everyone but yourself",
+    description: "Completely removes Nitro profile themes from everyone but yourself.",
     authors: [Devs.TheKodeToad],
     isVencord: true,
     tags: ["Appearance"],

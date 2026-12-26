@@ -51,7 +51,7 @@ function syncButton() {
 
 definePlugin({
     name: "Ingtoninator",
-    description: "Suffixes 'ington' to a random word in your message",
+    description: "Suffixes 'ington' to a random word in your message.",
     authors: [EquicordDevs.zyqunix, EquicordDevs.BioTomateDE],
     tags: ["Fun"],
     settings,

@@ -622,7 +622,7 @@ const coreCommands: Equicord.SlashCommand[] = [
 
 definePlugin({
     name: "MoreCommands",
-    description: "Adds various fun and useful commands",
+    description: "Adds various fun and useful commands.",
     authors: [Devs.Arjix, Devs.amy, Devs.Samu, EquicordDevs.zyqunix, EquicordDevs.ShadyGoat, Devs.thororen, Devs.Korbo, Devs.nyx, Devs.Samwich, EquicordDevs.Fafa, Devs.JacobTm, EquicordDevs.voidbbg],
     tags: ["Commands", "Fun", "Shortcuts"],
     settings,

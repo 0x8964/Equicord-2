@@ -102,7 +102,7 @@ function spoilerAttachments(msg: Record<string, any>) {
 
 definePlugin({
     name: "BlurNSFW",
-    description: "Blur attachments in NSFW channels until hovered",
+    description: "Blur attachments in NSFW channels until hovered.",
     tags: ["Privacy", "Appearance"],
     authors: [Devs.Ven],
     isVencord: true,

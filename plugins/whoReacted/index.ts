@@ -13,7 +13,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "WhoReacted",
-    description: "Renders the avatars of users who reacted to a message",
+    description: "Renders the avatars of users who reacted to a message.",
     tags: ["Reactions", "Chat", "Appearance"],
     authors: [Devs.Ven, Devs.KannaDev, Devs.newwares, Devs.paige],
     isVencord: true,

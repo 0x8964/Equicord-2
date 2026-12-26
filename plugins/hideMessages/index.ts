@@ -59,7 +59,7 @@ function findDm(channelId: string | undefined, userId: string | undefined): Reco
     return userId
         ? (isUserDm(channel, userId)
             ? channel
-            : ChannelStore.getChannels().find(candidate => isUserDm(candidate, userId)))
+            : ChannelStore.getDMChannelFromUserId(userId))
         : (channel?.type === 1 ? channel : undefined);
 }
 

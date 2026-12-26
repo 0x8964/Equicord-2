@@ -22,7 +22,7 @@ const settings = definePluginSettings({
     savedPasswords: {
         type: OptionType.STRING,
         default: "password, Password",
-        description: "Saved Passwords (Seperated with a , )",
+        description: "Saved Passwords (Separated with a , )",
     },
 });
 

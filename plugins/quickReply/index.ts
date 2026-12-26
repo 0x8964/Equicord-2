@@ -27,7 +27,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "QuickReply",
-    description: "Reply to (ctrl + up/down) and edit (ctrl + shift + up/down) messages via keybinds",
+    description: "Reply to (ctrl + up/down) and edit (ctrl + shift + up/down) messages via keybinds.",
     tags: ["Chat", "Shortcuts"],
     authors: [Devs.fawn, Devs.Ven, Devs.pylix],
     isVencord: true,

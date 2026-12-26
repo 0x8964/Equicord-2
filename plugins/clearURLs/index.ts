@@ -94,7 +94,7 @@ function cleanMessage(msg: { content: string; }) {
 
 definePlugin({
     name: "ClearURLs",
-    description: "Automatically removes tracking elements from URLs you send",
+    description: "Automatically removes tracking elements from URLs you send.",
     authors: [Devs.adryd, Devs.thororen],
     isVencord: true,
     tags: ["Privacy", "Utility"],

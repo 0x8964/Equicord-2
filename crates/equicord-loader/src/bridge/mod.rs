@@ -1,4 +1,5 @@
 mod engine;
+mod lazy;
 mod prelude_bytecode;
 mod storage;
 

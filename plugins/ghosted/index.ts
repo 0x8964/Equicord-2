@@ -152,13 +152,7 @@ function findDmChannelForUser(userId: string): string | undefined {
     for (const [cid, info] of Object.entries(ghostedDms)) {
         if (info.authorId === userId && Number(ChannelStore.getChannel(cid)?.type) !== 3) return cid;
     }
-    for (const ch of ChannelStore.getChannels()) {
-        if (Number(ch?.type) !== 1 || !Array.isArray(ch?.recipients)) continue;
-        if (ch.recipients.some((r: any) => (typeof r === "string" ? r : r?.id) === userId)) {
-            return String(ch.id);
-        }
-    }
-    return undefined;
+    return ChannelStore.getDMChannelFromUserId(userId)?.id;
 }
 
 function makeContextItem(channelId: string | undefined): Equicord.ContextMenuRow {
@@ -225,7 +219,7 @@ function scanCachedDms(): void {
     const me = UserStore.getCurrentUser();
     if (!me?.id) return;
     let changed = false;
-    for (const ch of ChannelStore.getChannels()) {
+    for (const ch of ChannelStore.getPrivateChannels()) {
         const type = Number(ch?.type);
         if (type !== 1 && type !== 3) continue;
         const cid = String(ch.id);
@@ -312,7 +306,7 @@ function syncIndicator(): void {
 
 definePlugin({
     name: "Ghosted",
-    description: "A cute ghost will appear if you don't answer their DMs",
+    description: "A cute ghost will appear if you don't answer their DMs.",
     tags: ["Chat", "Utility"],
     authors: [EquicordDevs.vei, Devs.sadan, EquicordDevs.justjxke, Devs.iamme],
     settings,

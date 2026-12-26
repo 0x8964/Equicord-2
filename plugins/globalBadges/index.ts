@@ -205,7 +205,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "GlobalBadges",
-    description: "Adds global badges from other client mods",
+    description: "Adds global badges from other client mods.",
     tags: ["Appearance"],
     authors: [Devs.HypedDomi, EquicordDevs.Wolfie, Devs.thororen, EquicordDevs.auggeeo],
     settings,

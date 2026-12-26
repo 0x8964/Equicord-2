@@ -61,7 +61,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "NoMosaic",
-    description: "Removes Discord image mosaic",
+    description: "Removes Discord image mosaic.",
     tags: ["Media", "Appearance", "Chat"],
     authors: [Devs.AutumnVN],
     isVencord: true,

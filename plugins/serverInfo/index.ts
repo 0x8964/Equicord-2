@@ -317,7 +317,7 @@ async function openGuildInfoModal(guildId: string): Promise<void> {
 
 definePlugin({
     name: "ServerInfo",
-    description: "Allows you to view info about a server",
+    description: "Allows you to view info about a server.",
     tags: ["Servers", "Utility"],
     authors: [Devs.Ven, Devs.Nuckyz, EquicordDevs.Z1xus],
     isVencord: true,

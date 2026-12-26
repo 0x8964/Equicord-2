@@ -290,7 +290,7 @@ function parseBoolArg(val: string | undefined): boolean | undefined {
 
 definePlugin({
     name: "SilentTyping",
-    description: "Hide that you are typing",
+    description: "Hide that you are typing.",
     authors: [Devs.Ven, Devs.Rini, Devs.ImBanana, EquicordDevs.Etorix],
     isVencord: true,
     isModified: true,

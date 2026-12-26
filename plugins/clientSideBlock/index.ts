@@ -12,7 +12,7 @@ const settings = definePluginSettings({
     },
     usersToBlock: {
         type: OptionType.STRING,
-        description: "User IDs seperated by a comma and a space",
+        description: "User IDs separated by a comma and a space",
         restartNeeded: true,
         default: "",
     },
@@ -218,7 +218,7 @@ function handleMessageEvent(msg: Record<string, any>) {
 
 definePlugin({
     name: "ClientSideBlock",
-    description: "Allows you to locally hide almost all content from any user",
+    description: "Allows you to locally hide almost all content from any user.",
     authors: [Devs.Samwich, EquicordDevs.KamiRu],
     tags: ["Utility"],
     settings,

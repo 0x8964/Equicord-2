@@ -16,7 +16,7 @@ let removeStyle: (() => void) | null = null;
 
 definePlugin({
     name: "NoTypingAnimation",
-    description: "Disables the CPU-intensive typing dots animation",
+    description: "Disables the CPU-intensive typing dots animation.",
     tags: ["Appearance"],
     authors: [Devs.AutumnVN],
     isVencord: true,

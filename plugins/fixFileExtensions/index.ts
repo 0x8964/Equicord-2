@@ -30,7 +30,7 @@ function fixFilename(file: string): string {
 
 definePlugin({
     name: "FixFileExtensions",
-    description: "Fixes file extensions by renaming them to a compatible supported format if possible",
+    description: "Fixes file extensions by renaming them to a compatible supported format if possible.",
     authors: [Devs.thororen],
     tags: ["Media", "Utility"],
 

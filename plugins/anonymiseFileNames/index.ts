@@ -85,7 +85,7 @@ function anonymise(originalFileName: string): string {
 
 definePlugin({
     name: "AnonymiseFileNames",
-    description: "Anonymise uploaded file names",
+    description: "Anonymise uploaded file names.",
     authors: [Devs.fawn],
     isVencord: true,
     isModified: true,

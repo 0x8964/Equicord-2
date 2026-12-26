@@ -1,5 +1,5 @@
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, MessageStore } from "@api/Stores";
+import { ChannelStore, GuildMemberStore, MessageStore } from "@api/Stores";
 import { Devs, EquicordDevs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -80,8 +80,8 @@ function shouldMention(authorId: string, guildId?: string): boolean {
     if (guildId && !isListed) {
         const roleSet = parseIdList(settings.store.roleList);
         if (roleSet.size > 0) {
-            const roles = memberRoles.get(`${guildId}:${authorId}`);
-            if (roles && roles.some(role => roleSet.has(role))) {
+            const roles = memberRoles.get(`${guildId}:${authorId}`) ?? GuildMemberStore.getMember(guildId, authorId)?.roles;
+            if (roles?.some((role: string) => roleSet.has(role))) {
                 isListed = true;
             }
         }
@@ -91,17 +91,11 @@ function shouldMention(authorId: string, guildId?: string): boolean {
 
 definePlugin({
     name: "NoReplyMention",
-    description: "Disables reply pings by default",
+    description: "Disables reply pings by default.",
     authors: [Devs.DustyAngel47, Devs.rae, Devs.pylix, Devs.outfoxxed, EquicordDevs.Rockykln],
     isVencord: true,
     tags: ["Chat", "Notifications"],
     settings,
-
-    start() {
-        for (const g of GuildStore.getGuilds()) {
-            recordGuildMembers(g?.id, g?.members);
-        }
-    },
 
     stop() {
         msgAuthors.clear();
@@ -109,16 +103,6 @@ definePlugin({
     },
 
     gateway: {
-        READY(data: { guilds?: { id?: string; members?: unknown }[] }) {
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
-                    recordGuildMembers(g?.id, g?.members);
-                }
-            }
-        },
-        GUILD_CREATE(g: { id?: string; members?: unknown }) {
-            recordGuildMembers(g?.id, g?.members);
-        },
         GUILD_MEMBERS_CHUNK(chunk: { guild_id?: string; members?: unknown }) {
             recordGuildMembers(chunk?.guild_id, chunk?.members);
         },

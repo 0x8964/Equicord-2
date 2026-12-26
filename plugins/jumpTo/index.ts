@@ -63,7 +63,7 @@ function channelHasRecipient(channel: Record<string, any> | undefined, userId: s
 function jumpToDm(event: Equicord.UiClickEvent, jump: (context: Equicord.UiClickEvent) => unknown) {
     let channel = event.channelId ? ChannelStore.getChannel(event.channelId) : undefined;
     if ((!channel || Number(channel.type) !== 1 || (event.userId && !channelHasRecipient(channel, event.userId))) && event.userId) {
-        channel = ChannelStore.getChannels().find(ch => Number(ch?.type) === 1 && channelHasRecipient(ch, event.userId!));
+        channel = ChannelStore.getDMChannelFromUserId(event.userId);
     }
     if (!channel || channel.guild_id) return;
     return jump({ ...event, channelId: String(channel.id), guildId: undefined });

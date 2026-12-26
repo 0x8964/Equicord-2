@@ -364,7 +364,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "IgnoreActivities",
-    description: "Ignore activities from showing up on your status ONLY. You can configure which ones are specifically ignored from the Registered Games and Activities tabs, or use the general settings below",
+    description: "Ignore activities from showing up on your status ONLY. You can configure which ones are specifically ignored from the Registered Games and Activities tabs, or use the general settings below.",
     tags: ["Activity", "Privacy", "Customisation"],
     authors: [Devs.Nuckyz, Devs.Kylie],
     isVencord: true,

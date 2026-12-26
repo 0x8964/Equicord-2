@@ -71,7 +71,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "MessageColors",
-    description: "Displays color codes like #FF0042 inside of messages",
+    description: "Displays color codes like #FF0042 inside of messages.",
     tags: ["Appearance", "Chat"],
     authors: [EquicordDevs.Hen],
     settings,

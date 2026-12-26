@@ -32,7 +32,7 @@ function rewritePresenceList(presences: unknown): boolean {
 
 definePlugin({
     name: "ShowSongName",
-    description: "Shows song name instead of artist for Spotify activity",
+    description: "Shows song name instead of artist for Spotify activity.",
     authors: [Devs.prism],
     tags: ["Activity"],
 

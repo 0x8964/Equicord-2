@@ -82,7 +82,7 @@ function hydrateReply(msg: Record<string, any>): boolean {
 
 definePlugin({
     name: "ValidReply",
-    description: 'Fixes "Message could not be loaded" upon hovering over the reply',
+    description: 'Fixes "Message could not be loaded" upon hovering over the reply.',
     authors: [Devs.newwares],
     isVencord: true,
     tags: ["Chat", "Utility"],

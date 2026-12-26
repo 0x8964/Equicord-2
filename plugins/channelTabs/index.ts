@@ -122,13 +122,7 @@ function resolveChannelName(channelId: string): string {
 }
 
 function resolveDmChannelForUser(userId: string): string | undefined {
-    for (const ch of ChannelStore.getChannels()) {
-        if (ch?.type === 1 && Array.isArray(ch.recipients)) {
-            const matches = ch.recipients.some((r: any) => String(typeof r === "string" ? r : r?.id ?? "") === userId);
-            if (matches && typeof ch.id === "string") return ch.id;
-        }
-    }
-    return undefined;
+    return ChannelStore.getDMChannelFromUserId(userId)?.id;
 }
 
 function getSelectedTab(): TabEntry | undefined {
@@ -936,7 +930,7 @@ async function hydrateFromStorage(expectedRun: number): Promise<void> {
 
 definePlugin({
     name: "ChannelTabs",
-    description: "Group your commonly visited channels in tabs, like a browser",
+    description: "Group your commonly visited channels in tabs, like a browser.",
     tags: ["Appearance", "Customisation", "Organisation", "Servers"],
     authors: [Devs.TheSun, Devs.TheKodeToad, EquicordDevs.keifufu, Devs.Nickyux, EquicordDevs.DiabeloDEV, EquicordDevs.justjxke, EquicordDevs.keircn],
     settings,

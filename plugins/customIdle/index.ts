@@ -59,7 +59,7 @@ function confirmBackOnline(): void {
 
 definePlugin({
     name: "CustomIdle",
-    description: "Allows you to set the time before Discord goes idle (or disable auto-idle)",
+    description: "Allows you to set the time before Discord goes idle (or disable auto-idle).",
     tags: ["Activity", "Customisation"],
     authors: [Devs.newwares],
     isVencord: true,

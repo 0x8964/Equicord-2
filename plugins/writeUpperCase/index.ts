@@ -12,7 +12,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "WriteUpperCase",
-    description: "Changes the first Letter of each Sentence in Message Inputs to Uppercase",
+    description: "Changes the first Letter of each Sentence in Message Inputs to Uppercase.",
     authors: [Devs.Samwich, EquicordDevs.KrystalSkull],
     tags: ["Appearance", "Customisation", "Chat"],
     settings,

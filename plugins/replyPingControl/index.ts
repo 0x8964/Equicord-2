@@ -73,7 +73,7 @@ function rememberOwnMessage(id: string) {
 
 definePlugin({
     name: "ReplyPingControl",
-    description: "Control whether to always or never get pinged on message replies, with whitelist and blacklist features",
+    description: "Control whether to always or never get pinged on message replies, with whitelist and blacklist features.",
     authors: [Devs.ant0n, EquicordDevs.MrDiamond, EquicordDevs.keircn],
     tags: ["Chat", "Notifications"],
     settings,

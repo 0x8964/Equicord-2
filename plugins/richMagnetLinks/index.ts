@@ -68,7 +68,7 @@ function decorateMessage(msg: Record<string, any>) {
 
 definePlugin({
     name: "RichMagnetLinks",
-    description: "Renders magnet links like message links",
+    description: "Renders magnet links like message links.",
     authors: [EquicordDevs.cassie, EquicordDevs.mochienya, EquicordDevs.secp192k1],
     tags: ["Appearance", "Chat"],
 

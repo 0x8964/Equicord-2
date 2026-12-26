@@ -17,7 +17,7 @@ function stripAutoUnreadOverrides(overrides: Record<string, any>): boolean {
 // (message_notifications: 0) on channel override PATCHes when the user only opened/interacted with it.
 definePlugin({
     name: "StopAutoUnread",
-    description: 'Stops Discord from automatically bumping a channels notification setting to "All Messages"',
+    description: 'Stops Discord from automatically bumping a channels notification setting to "All Messages".',
     authors: [EquicordDevs.SobakinTech],
     tags: ["Notifications"],
 

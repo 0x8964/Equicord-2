@@ -152,42 +152,40 @@ definePlugin({
         removeMessageAccessory("EquicordHelper");
     },
 
-    gateway: {
-        READY(data: { guilds?: { id?: string; }[]; }) {
-            if (warnedUnofficial || settings.store.dismissedUnofficialGuildWarning) return;
-            if (!GuildStore.getGuild(UNOFFICIAL_GUILD_ID) && !data?.guilds?.some(g => g?.id === UNOFFICIAL_GUILD_ID)) return;
-            warnedUnofficial = true;
+    onReady() {
+        if (warnedUnofficial || settings.store.dismissedUnofficialGuildWarning) return;
+        if (!GuildStore.getGuild(UNOFFICIAL_GUILD_ID)) return;
+        warnedUnofficial = true;
 
-            const body = (): Equicord.UiNode => ({
-                type: "stack",
-                gap: 16,
-                children: [
-                    {
-                        type: "text",
-                        text: "The discord.gg/equicord invite and the server behind it do not belong to us. To avoid impersonators, please join our only official server at discord.gg/wKgT9j2xfN.",
-                    },
-                    { type: "checkbox", label: "Don't show this again", value: settings.store.dismissedUnofficialGuildWarning ?? false, action: "hide" },
-                ],
-            });
-            const modal = openModal({
-                title: "Unofficial Equicord Server",
-                size: "md",
-                body: body(),
-                footer: [
-                    { label: "Dismiss", variant: "secondary", action: "dismiss" },
-                    { label: "Leave Server", variant: "danger", action: "leave" },
-                ],
-                onAction(action) {
-                    if (action === "hide") {
-                        settings.store.dismissedUnofficialGuildWarning = !settings.store.dismissedUnofficialGuildWarning;
-                        modal.update({ body: body() });
-                        return;
-                    }
-                    if (action === "leave") void RestAPI.del({ url: `/users/@me/guilds/${UNOFFICIAL_GUILD_ID}` });
-                    modal.close();
+        const body = (): Equicord.UiNode => ({
+            type: "stack",
+            gap: 16,
+            children: [
+                {
+                    type: "text",
+                    text: "The discord.gg/equicord invite and the server behind it do not belong to us. To avoid impersonators, please join our only official server at discord.gg/wKgT9j2xfN.",
                 },
-            });
-        },
+                { type: "checkbox", label: "Don't show this again", value: settings.store.dismissedUnofficialGuildWarning ?? false, action: "hide" },
+            ],
+        });
+        const modal = openModal({
+            title: "Unofficial Equicord Server",
+            size: "md",
+            body: body(),
+            footer: [
+                { label: "Dismiss", variant: "secondary", action: "dismiss" },
+                { label: "Leave Server", variant: "danger", action: "leave" },
+            ],
+            onAction(action) {
+                if (action === "hide") {
+                    settings.store.dismissedUnofficialGuildWarning = !settings.store.dismissedUnofficialGuildWarning;
+                    modal.update({ body: body() });
+                    return;
+                }
+                if (action === "leave") void RestAPI.del({ url: `/users/@me/guilds/${UNOFFICIAL_GUILD_ID}` });
+                modal.close();
+            },
+        });
     },
 
     onBeforeMessageSend(channelId) {

@@ -14,7 +14,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "VolumeBooster",
-    description: "Allows you to set the user and stream volume above the default maximum",
+    description: "Allows you to set the user and stream volume above the default maximum.",
     tags: ["Voice", "Utility"],
     authors: [Devs.Nuckyz, Devs.sadan],
     isVencord: true,

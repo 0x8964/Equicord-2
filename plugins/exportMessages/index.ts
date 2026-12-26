@@ -154,7 +154,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "ExportMessages",
-    description: "Allows you to export any message to a file",
+    description: "Allows you to export any message to a file.",
     authors: [EquicordDevs.veygax, EquicordDevs.dat_insanity],
     tags: ["Chat", "Utility"],
     settings,

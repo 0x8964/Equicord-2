@@ -27,7 +27,7 @@ function getCurrentVoiceChannelId(): string | null {
 
 definePlugin({
     name: "VoiceChatDoubleClick",
-    description: "Join voice chats via double click instead of single click",
+    description: "Join voice chats via double click instead of single click.",
     tags: ["Voice"],
     authors: [Devs.Ven, Devs.D3SOX, Devs.sadan],
     isVencord: true,

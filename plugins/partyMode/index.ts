@@ -23,7 +23,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "PartyMode",
-    description: "Allows you to use party mode cause the party never ends ✨",
+    description: "Allows you to use party mode cause the party never ends ✨.",
     tags: ["Fun"],
     authors: [Devs.UwUDev],
     settings,

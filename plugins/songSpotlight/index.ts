@@ -486,7 +486,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "SongSpotlight",
-    description: "Show off songs on your profile",
+    description: "Show off songs on your profile.",
     tags: ["Appearance", "Media"],
     authors: [EquicordDevs.nexpid],
     settings,

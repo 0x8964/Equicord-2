@@ -14,7 +14,7 @@ function unhideResource(ch: Record<string, any>): boolean {
 
 definePlugin({
     name: "ShowResourceChannels",
-    description: "shows the channels hidden behind the server resources in the channel list",
+    description: "Shows the channels hidden behind the server resources in the channel list.",
     authors: [EquicordDevs.VillainsRule],
     tags: ["Servers"],
 

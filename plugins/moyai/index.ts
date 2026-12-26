@@ -1,6 +1,6 @@
 import { playAudio } from "@api/AudioPlayer";
 import { definePluginSettings } from "@api/Settings";
-import { GuildStore, RelationshipStore, SelectedChannelStore, UserStore, WindowStore } from "@api/Stores";
+import { RelationshipStore, SelectedChannelStore, UserStore, WindowStore } from "@api/Stores";
 import { Devs } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
@@ -11,7 +11,6 @@ const MOYAI_NAME_RE = /moy?ai/i;
 const CUSTOM_MOYAI_RE = /<a?:\w*moy?ai\w*:\d{17,20}>/gi;
 
 const blockedUsers = new Set<string>();
-const customMoyaiIds = new Set<string>();
 const pendingTimers = new Set<number>();
 
 function isBlockedUser(userId: string | undefined): boolean {
@@ -25,7 +24,6 @@ function isMoyaiEmoji(emoji: { name?: string; id?: string } | null | undefined):
     if (!emoji) return false;
     if (emoji.name === MOYAI) return true;
     if (typeof emoji.name === "string" && MOYAI_NAME_RE.test(emoji.name)) return true;
-    if (typeof emoji.id === "string" && customMoyaiIds.has(emoji.id)) return true;
     return false;
 }
 
@@ -101,45 +99,24 @@ definePlugin({
 
     start() {
         blockedUsers.clear();
-        customMoyaiIds.clear();
         for (const rel of RelationshipStore.getBlocked()) {
             const id = rel?.id ?? rel?.user?.id;
             if (typeof id === "string") blockedUsers.add(id);
-        }
-        for (const g of GuildStore.getGuilds()) {
-            if (!Array.isArray(g?.emojis)) continue;
-            for (const e of g.emojis) {
-                if (typeof e?.id === "string" && typeof e?.name === "string" && MOYAI_NAME_RE.test(e.name)) {
-                    customMoyaiIds.add(e.id);
-                }
-            }
         }
     },
 
     stop() {
         clearTimers();
         blockedUsers.clear();
-        customMoyaiIds.clear();
     },
 
     gateway: {
-        READY(data: { relationships?: { id?: string; type?: number; user?: { id?: string } }[]; guilds?: { emojis?: { id?: string; name?: string }[] }[] }) {
+        READY(data: { relationships?: { id?: string; type?: number; user?: { id?: string } }[] }) {
             blockedUsers.clear();
-            customMoyaiIds.clear();
             if (Array.isArray(data?.relationships)) {
                 for (const r of data.relationships) {
                     const id = r?.id ?? r?.user?.id;
                     if (r?.type === 2 && typeof id === "string") blockedUsers.add(id);
-                }
-            }
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
-                    if (!Array.isArray(g?.emojis)) continue;
-                    for (const e of g.emojis) {
-                        if (typeof e?.id === "string" && typeof e?.name === "string" && MOYAI_NAME_RE.test(e.name)) {
-                            customMoyaiIds.add(e.id);
-                        }
-                    }
                 }
             }
         },
@@ -160,22 +137,6 @@ definePlugin({
         RELATIONSHIP_REMOVE(r: { id?: string; user?: { id?: string } }) {
             const id = r?.id ?? r?.user?.id;
             if (typeof id === "string") blockedUsers.delete(id);
-        },
-        GUILD_CREATE(g: { emojis?: { id?: string; name?: string }[] }) {
-            if (!Array.isArray(g?.emojis)) return;
-            for (const e of g.emojis) {
-                if (typeof e?.id === "string" && typeof e?.name === "string" && MOYAI_NAME_RE.test(e.name)) {
-                    customMoyaiIds.add(e.id);
-                }
-            }
-        },
-        GUILD_EMOJIS_UPDATE(data: { emojis?: { id?: string; name?: string }[] }) {
-            if (!Array.isArray(data?.emojis)) return;
-            for (const e of data.emojis) {
-                if (typeof e?.id === "string" && typeof e?.name === "string" && MOYAI_NAME_RE.test(e.name)) {
-                    customMoyaiIds.add(e.id);
-                }
-            }
         },
         MESSAGE_CREATE(msg: { channel_id?: string; author?: { id?: string; bot?: boolean }; content?: string }) {
             if (settings.store.ignoreBots && msg?.author?.bot) return;

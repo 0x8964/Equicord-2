@@ -22,7 +22,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "MessageFetchTimer",
-    description: "Shows how long it took to fetch messages for the current channel",
+    description: "Shows how long it took to fetch messages for the current channel.",
     authors: [EquicordDevs.GroupXyz],
     tags: ["Chat", "Utility"],
     settings,

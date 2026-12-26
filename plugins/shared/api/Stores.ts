@@ -4,11 +4,17 @@ const { stores } = equicord;
 
 export const UserStore = Object.freeze({ getCurrentUser: stores.me, getUser: stores.user });
 export const GuildStore = Object.freeze({ getGuild: stores.guild, getGuilds: stores.guilds });
-export const ChannelStore = Object.freeze({ getChannel: stores.channel, getChannels: stores.channels });
+export const GuildMemberStore = Object.freeze({ getMember: stores.member });
+export const ChannelStore = Object.freeze({
+    getChannel: stores.channel,
+    getChannels: stores.channels,
+    getPrivateChannels: stores.privateChannels,
+    getDMChannelFromUserId: stores.dmChannel,
+});
 export const SelectedChannelStore = Object.freeze({ getChannelId: stores.activeChannelId });
 export const WindowStore = Object.freeze({ isFocused: stores.windowFocused });
 export const RelationshipStore = Object.freeze({ getRelationship: stores.relationship, getFriends: stores.friends, getBlocked: stores.blocked });
-export const VoiceStateStore = Object.freeze({ getVoiceStateForUser: stores.voiceState, getVoiceStatesForChannel: stores.voiceChannelUsers });
+export const VoiceStateStore = Object.freeze({ getVoiceStateForUser: stores.voiceState, getVoiceStatesForChannel: stores.voiceChannelUsers, getAllVoiceStates: stores.voiceStates });
 export const PresenceStore = Object.freeze({ getPresence: stores.presence, getStatus: stores.status });
 export const MessageStore = Object.freeze({ getMessage: stores.message, getMessages: stores.messages });
 export const { DraftType } = equicord.commands;
@@ -31,16 +37,21 @@ function toBits(value: unknown): bigint {
     }
 }
 
-function computePermissions(context: Record<string, any>, userId?: string): bigint | undefined {
-    const isChannel = typeof context.type === "number";
-    const guildId = isChannel ? context.guild_id : context.id;
-    const guild = typeof guildId === "string" ? stores.guild(guildId) : undefined;
-    const uid = userId ?? stores.me()?.id;
-    if (!guild || !uid) return undefined;
-    if (String(guild.owner_id ?? "") === uid) return ALL_PERMISSIONS;
+interface GuildAccess {
+    everything: boolean;
+    perms: bigint;
+    roleIds: Set<string>;
+}
 
-    const member = (Array.isArray(guild.members) ? guild.members : [])
-        .find((m: any) => String(m?.user?.id ?? m?.user_id ?? "") === uid);
+// One handler often checks every channel of a guild, so the guild is worked out once per run.
+const guildAccess = new Map<string, GuildAccess | undefined>();
+
+function computeGuildAccess(guildId: string, uid: string): GuildAccess | undefined {
+    const guild = stores.guild(guildId);
+    if (!guild) return undefined;
+    if (String(guild.owner_id ?? "") === uid) return { everything: true, perms: ALL_PERMISSIONS, roleIds: new Set() };
+
+    const member = stores.member(guildId, uid);
     const roles: any[] = Array.isArray(guild.roles) ? guild.roles : [];
     const everyone = roles.find(r => String(r?.id ?? "") === guildId);
     if (!everyone || !Array.isArray(member?.roles)) return undefined;
@@ -50,7 +61,27 @@ function computePermissions(context: Record<string, any>, userId?: string): bigi
     for (const r of roles) {
         if (roleIds.has(String(r?.id ?? ""))) perms |= toBits(r.permissions);
     }
-    if ((perms & PermissionsBits.ADMINISTRATOR) !== 0n) return ALL_PERMISSIONS;
+    return { everything: (perms & PermissionsBits.ADMINISTRATOR) !== 0n, perms, roleIds };
+}
+
+function getGuildAccess(guildId: string, uid: string): GuildAccess | undefined {
+    const key = guildId + ":" + uid;
+    if (guildAccess.has(key)) return guildAccess.get(key);
+    if (!guildAccess.size) void Promise.resolve().then(() => guildAccess.clear());
+    const access = computeGuildAccess(guildId, uid);
+    guildAccess.set(key, access);
+    return access;
+}
+
+function computePermissions(context: Record<string, any>, userId?: string): bigint | undefined {
+    const isChannel = typeof context.type === "number";
+    const guildId = isChannel ? context.guild_id : context.id;
+    const uid = userId ?? stores.me()?.id;
+    const access = typeof guildId === "string" && uid ? getGuildAccess(guildId, uid) : undefined;
+    if (!access) return undefined;
+    if (access.everything) return ALL_PERMISSIONS;
+    const { roleIds } = access;
+    let { perms } = access;
     if (!isChannel) return perms;
 
     const source = THREAD_TYPES.has(context.type) && context.parent_id

@@ -1,13 +1,13 @@
 import { sendBotMessage } from "@api/Commands";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, PermissionStore, RelationshipStore, UserStore, VoiceStateStore } from "@api/Stores";
+import { ChannelStore, PermissionStore, RelationshipStore, UserStore, VoiceStateStore } from "@api/Stores";
 import { Devs, PermissionsBits } from "@utils/constants";
 import definePlugin, { OptionType } from "@utils/types";
 
 const settings = definePluginSettings({
     friendDirectMessages: {
         type: OptionType.BOOLEAN,
-        description: "Recieve notifications in your friends' DMs when they join a voice channel",
+        description: "Receive notifications in your friends' DMs when they join a voice channel",
         default: true,
     },
     friendDirectMessagesShowMembers: {
@@ -22,7 +22,7 @@ const settings = definePluginSettings({
     },
     friendDirectMessagesSelf: {
         type: OptionType.BOOLEAN,
-        description: "Recieve notifications in your friends' DMs even if you are in the same voice channel as them",
+        description: "Receive notifications in your friends' DMs even if you are in the same voice channel as them",
         default: false,
     },
     friendDirectMessagesSilent: {
@@ -32,12 +32,12 @@ const settings = definePluginSettings({
     },
     allowedFriends: {
         type: OptionType.STRING,
-        description: "Comma or space separated list of friends' user IDs you want to recieve join messages from",
+        description: "Comma or space separated list of friends' user IDs you want to receive join messages from",
         default: "",
     },
     ignoredFriends: {
         type: OptionType.STRING,
-        description: "Comma or space separated list of friends' user IDs you do NOT want to recieve join messages from",
+        description: "Comma or space separated list of friends' user IDs you do NOT want to receive join messages from",
         default: "",
     },
     ignoreBlockedUsers: {
@@ -104,18 +104,11 @@ function recordGuild(g: Record<string, any>): void {
             }
         }
     }
-    if (Array.isArray(g?.members)) {
-        for (const m of g.members) {
-            if (typeof m?.user?.id === "string") {
-                userNames.set(m.user.id, m.user.global_name || m.user.username || m.user.id);
-            }
-        }
-    }
 }
 
 definePlugin({
     name: "VoiceJoinMessages",
-    description: "Recieve client-side ephemeral messages when your friends join voice channels",
+    description: "Receive client-side ephemeral messages when your friends join voice channels.",
     authors: [Devs.Sqaaakoi, Devs.thororen],
     tags: ["Servers", "Utility", "Voice"],
     settings,
@@ -138,18 +131,8 @@ definePlugin({
             const id = b?.id ?? b?.user?.id;
             if (typeof id === "string") blocked.add(id);
         }
-        for (const g of GuildStore.getGuilds()) recordGuild(g);
-        for (const ch of ChannelStore.getChannels()) {
-            if (typeof ch?.id === "string") {
-                if (ch.type === 2 || ch.type === 13) {
-                    for (const vs of VoiceStateStore.getVoiceStatesForChannel(ch.id)) {
-                        if (typeof vs?.user_id === "string") {
-                            userVoiceChannel.set(vs.user_id, ch.id);
-                            if (vs.user_id === selfId) selfVoiceChannel = ch.id;
-                        }
-                    }
-                }
-            }
+        for (const vs of VoiceStateStore.getAllVoiceStates()) {
+            if (typeof vs?.user_id === "string" && typeof vs?.channel_id === "string") userVoiceChannel.set(vs.user_id, vs.channel_id);
         }
     },
 
@@ -248,8 +231,7 @@ definePlugin({
                     }
                 }
 
-                const dmChannelId = ChannelStore.getChannels().find(ch => ch?.type === 1
-                    && (ch.recipient_ids?.includes(userId) || ch.recipients?.some((r: any) => r?.id === userId)))?.id;
+                const dmChannelId = ChannelStore.getDMChannelFromUserId(userId)?.id;
                 if (!dmChannelId) return;
                 const user = UserStore.getUser(userId);
                 sendBotMessage(dmChannelId, {

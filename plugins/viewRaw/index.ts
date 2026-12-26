@@ -245,7 +245,7 @@ function handleViewRaw(kind: "message" | "guild" | "channel" | "role" | "user" |
 migratePluginSettings("ViewRaw", "ViewRawVariant");
 definePlugin({
     name: "ViewRaw",
-    description: "Copy and view the raw content/data of any message, channel or guild",
+    description: "Copy and view the raw content/data of any message, channel or guild.",
     tags: ["Chat", "Developers"],
     authors: [Devs.KingFish, Devs.Ven, Devs.rad, Devs.ImLvna],
     isVencord: true,

@@ -372,7 +372,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "MoreStickers",
-    description: "Adds sticker packs from other social media platforms. (e.g. LINE)",
+    description: "Adds sticker packs from other social media platforms. (e.g. LINE).",
     tags: ["Chat", "Emotes", "Media"],
     authors: [EquicordDevs.Leko, Devs.Arjix],
     settings,

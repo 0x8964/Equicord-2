@@ -5,6 +5,7 @@ pub mod fnv;
 pub mod hook;
 pub mod image;
 pub mod intern;
+pub mod lazy_json;
 pub mod leaked_text;
 pub mod ops;
 #[cfg(test)]

@@ -355,7 +355,7 @@ const settings = definePluginSettings({
         type: OptionType.SELECT,
         options: [
             { value: "above", label: "Above Player(s)" },
-            { value: "below", label: "Below  Player(s)", default: true },
+            { value: "below", label: "Below Player(s)", default: true },
         ],
     },
     translateTo: {
@@ -731,7 +731,7 @@ function syncLyricsLoop(): void {
 
 definePlugin({
     name: "MusicControls",
-    description: "Music Controls and Lyrics for multiple services ",
+    description: "Music Controls and Lyrics for multiple services .",
     tags: ["Media", "Activity"],
     authors: [Devs.Ven, Devs.afn, Devs.KraXen72, Devs.Av32000, Devs.nin0dev, Devs.thororen, EquicordDevs.vmohammad, Devs.Joona],
     settings,

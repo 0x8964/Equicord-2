@@ -169,7 +169,7 @@ function recordMergedPresences(merged?: { friends?: any[]; guilds?: any[][] }): 
 
 definePlugin({
     name: "PlatformIndicators",
-    description: "Adds platform indicators (Desktop, Mobile, Web...) to users",
+    description: "Adds platform indicators (Desktop, Mobile, Web...) to users.",
     authors: [Devs.kemo, Devs.TheSun, Devs.Nuckyz, Devs.Ven, EquicordDevs.neoarz],
     isVencord: true,
     isModified: true,

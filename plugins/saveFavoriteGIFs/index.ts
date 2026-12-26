@@ -154,7 +154,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "SaveFavoriteGIFs",
-    description: "Export favorited GIF urls",
+    description: "Export favorited GIF urls.",
     authors: [Devs.thororen],
     tags: ["Emotes", "Utility"],
     settings,

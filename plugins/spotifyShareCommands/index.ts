@@ -75,7 +75,7 @@ function makeCommand(name: string, formatUrl: (track: SpotifyTrackInfo & { syncI
 
 definePlugin({
     name: "SpotifyShareCommands",
-    description: "Share your current Spotify track, album or artist via slash command (/track, /album, /artist)",
+    description: "Share your current Spotify track, album or artist via slash command (/track, /album, /artist).",
     authors: [Devs.katlyn],
     isVencord: true,
     tags: ["Media", "Commands"],

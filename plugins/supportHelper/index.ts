@@ -139,7 +139,7 @@ function generatePluginList() {
 definePlugin({
     name: "SupportHelper",
     required: true,
-    description: "Helps us provide support to you",
+    description: "Helps us provide support to you.",
     authors: [Devs.Ven],
     tags: ["Utility"],
 

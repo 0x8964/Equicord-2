@@ -96,7 +96,7 @@ async function openServerProfile(event: Equicord.UiClickEvent): Promise<void> {
 
 definePlugin({
     name: "AccountPanelServerProfile",
-    description: "Right click your account panel in the bottom left to view your profile in the current server",
+    description: "Right click your account panel in the bottom left to view your profile in the current server.",
     tags: ["Appearance", "Servers"],
     authors: [Devs.Nuckyz, Devs.relitrix],
     isVencord: true,

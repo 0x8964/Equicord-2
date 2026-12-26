@@ -152,7 +152,7 @@ function syncYoutubeDescription(msg: Record<string, any>): void {
 
 definePlugin({
     name: "BetterYouTubeEmbeds",
-    description: "Block ads & bypass UMG blocks",
+    description: "Block ads & bypass UMG blocks.",
     tags: ["Media", "Utility"],
     authors: [Devs.coolelectronics, Devs.ImLvna, Devs.Ven, Devs.arHSM],
     isVencord: true,

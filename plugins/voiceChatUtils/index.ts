@@ -120,7 +120,7 @@ const VoiceChannelContext: NavContextMenuPatchCallback = (children, { channelId 
 
 definePlugin({
     name: "VoiceChatUtilities",
-    description: "This plugin allows you to perform multiple actions on an entire channel (move, mute, disconnect, etc.) (originally by dutake)",
+    description: "This plugin allows you to perform multiple actions on an entire channel (move, mute, disconnect, etc.) (originally by dutake).",
     authors: [Devs.D3SOX, EquicordDevs.nickwoah],
     tags: ["Chat", "Servers", "Voice"],
     settings,

@@ -11,7 +11,7 @@ let removeContextMenu: (() => void) | undefined;
 
 definePlugin({
     name: "UnsuppressEmbeds",
-    description: "Allows you to unsuppress embeds in messages",
+    description: "Allows you to unsuppress embeds in messages.",
     authors: [Devs.rad, Devs.HypedDomi],
     isVencord: true,
     tags: ["Chat", "Utility"],

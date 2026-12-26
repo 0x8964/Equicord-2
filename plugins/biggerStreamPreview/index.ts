@@ -101,7 +101,7 @@ function renderStreamItem(context: Equicord.ContextMenuContext) {
 
 definePlugin({
     name: "BiggerStreamPreview",
-    description: "This plugin allows you to enlarge stream previews",
+    description: "This plugin allows you to enlarge stream previews.",
     tags: ["Media", "Appearance"],
     authors: [Devs.phil],
     isVencord: true,

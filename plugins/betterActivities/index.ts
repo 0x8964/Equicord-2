@@ -64,7 +64,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "BetterActivities",
-    description: "Shows activity icons in the member list and allows showing all activities",
+    description: "Shows activity icons in the member list and allows showing all activities.",
     tags: ["Activity"],
     authors: [Devs.D3SOX, Devs.Arjix, Devs.AutumnVN, Devs.thororen],
     settings,

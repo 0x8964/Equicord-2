@@ -414,6 +414,20 @@ function shouldIgnore(msg: CachedMsg, isGhostPing: boolean): boolean {
     return !settings.store.cacheMessagesFromServers && guildId != null && !isGuildW;
 }
 
+// Cheap enough for every message of a busy server, most of which are never logged.
+function shouldCache(data: Record<string, any>): boolean {
+    const channelId = String(data.channel_id ?? "");
+    const whitelisted = parseIdSet(settings.store.whitelistedIds);
+    const isAuthorWhitelisted = whitelisted.has(data.author?.id);
+
+    if (!settings.store.cacheMessagesFromServers && typeof data.guild_id === "string") {
+        const isCurrent = settings.store.alwaysLogCurrentChannel && getActiveChannelId() === channelId;
+        if (!whitelisted.has(channelId) && !isAuthorWhitelisted && !whitelisted.has(data.guild_id) && !isCurrent && !doesMentionMe(data)) return false;
+    }
+    if (settings.store.ignoreBots && data.author?.bot && !isAuthorWhitelisted) return false;
+    return !settings.store.ignoreWebhooks || !data.webhook_id || isAuthorWhitelisted;
+}
+
 const VALID_QUERY_KEYS = new Set([
     "server", "guild", "channel", "in", "user", "from", "message", "has",
     "before", "after", "around", "near", "during", "status",
@@ -962,7 +976,7 @@ const settings = definePluginSettings({
     permanentlyRemoveLogByDefault: {
         default: false,
         type: OptionType.BOOLEAN,
-        description: "Vencord's base MessageLogger remove log button wiil delete logs permanently",
+        description: "Vencord's base MessageLogger remove log button will delete logs permanently",
     },
     hideMessageFromMessageLoggers: {
         default: false,
@@ -1400,7 +1414,7 @@ function buildSubmenu(scopes: readonly ("server" | "channel" | "user")[], includ
 
 definePlugin({
     name: "MessageLoggerEnhanced",
-    description: "Improves MessageLogger with edited message history, ghost ping detection and more",
+    description: "Improves MessageLogger with edited message history, ghost ping detection and more.",
     tags: ["Chat", "Servers"],
     authors: [Devs.Aria, EquicordDevs.keircn],
     settings,
@@ -1468,7 +1482,7 @@ definePlugin({
     gatewayBefore: {
         MESSAGE_UPDATE(data: Record<string, any>) {
             const id = data?.id ? String(data.id) : "";
-            if (!id || recentCache.has(id) || typeof data?.channel_id !== "string") return;
+            if (!id || recentCache.has(id) || typeof data?.channel_id !== "string" || !shouldCache(data)) return;
             const fromStore = MessageStore.getMessage(data.channel_id, id);
             if (fromStore) cacheMessage(id, extractCachedFromRaw(fromStore));
         },
@@ -1510,24 +1524,7 @@ definePlugin({
             const id = data?.id ? String(data.id) : "";
             if (!id) return;
 
-            const guildId = typeof data.guild_id === "string" ? data.guild_id : undefined;
-            const channelId = String(data.channel_id ?? "");
-            const authorId = typeof data.author?.id === "string" ? data.author.id : undefined;
-            const whitelisted = parseIdSet(settings.store.whitelistedIds);
-            const isAuthorWhitelisted = Boolean(authorId && whitelisted.has(authorId));
-
-            if (!settings.store.cacheMessagesFromServers && guildId != null) {
-                const isWhitelisted = whitelisted.has(channelId)
-                    || isAuthorWhitelisted
-                    || whitelisted.has(guildId);
-                const activeCh = getActiveChannelId();
-                const isCurrent = Boolean(settings.store.alwaysLogCurrentChannel && activeCh && activeCh === channelId);
-                if (!isWhitelisted && !isCurrent && !doesMentionMe(data)) return;
-            }
-
-            if (settings.store.ignoreBots && data?.author?.bot && !isAuthorWhitelisted) return;
-            if (settings.store.ignoreWebhooks && data?.webhook_id && !isAuthorWhitelisted) return;
-
+            if (!shouldCache(data)) return;
             cacheMessage(id, extractCachedFromRaw(data));
         },
         MESSAGE_UPDATE(data: Record<string, any>) {

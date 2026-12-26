@@ -305,7 +305,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "CustomTimestamps",
-    description: "Custom timestamps on messages and tooltips",
+    description: "Custom timestamps on messages and tooltips.",
     tags: ["Appearance", "Customisation"],
     authors: [Devs.Rini, EquicordDevs.nvhhr, EquicordDevs.Suffocate, Devs.Obsidian],
     settings,

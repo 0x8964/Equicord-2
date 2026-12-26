@@ -254,7 +254,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "SongLink",
-    description: "Adds streaming service buttons below song links",
+    description: "Adds streaming service buttons below song links.",
     authors: [Devs.nin0dev, EquicordDevs.NassCT],
     tags: ["Media", "Utility"],
     settings,

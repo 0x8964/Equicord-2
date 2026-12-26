@@ -131,7 +131,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "MessageLatency",
-    description: "Displays an indicator for messages that took ≥n seconds to send",
+    description: "Displays an indicator for messages that took ≥n seconds to send.",
     authors: [Devs.arHSM],
     isVencord: true,
     tags: ["Chat", "Utility"],

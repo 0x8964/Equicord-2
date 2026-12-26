@@ -30,7 +30,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "AlwaysTrust",
-    description: "Removes the annoying untrusted domain and suspicious file popup",
+    description: "Removes the annoying untrusted domain and suspicious file popup.",
     authors: [Devs.zt, Devs.Trwy],
     isVencord: true,
     isModified: true,

@@ -88,7 +88,7 @@ function upgradeMessage(msg: Record<string, any>): boolean {
 
 definePlugin({
     name: "FixImagesQuality",
-    description: "Improves quality of images by loading them at their original resolution",
+    description: "Improves quality of images by loading them at their original resolution.",
     authors: [Devs.Nuckyz, Devs.Ven],
     isVencord: true,
     tags: ["Media", "Appearance"],

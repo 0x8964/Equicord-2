@@ -56,7 +56,7 @@ function syncVoiceStyles(): void {
 
 definePlugin({
     name: "FullVCPFP",
-    description: "Makes avatars take up the entire vc tile",
+    description: "Makes avatars take up the entire vc tile.",
     tags: ["Appearance", "Voice"],
     authors: [EquicordDevs.mochienya],
 

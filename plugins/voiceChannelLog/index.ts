@@ -36,7 +36,6 @@ const MAX_ENTRIES = 200;
 
 const blockedUsers = new Set<string>();
 const userNames = new Map<string, string>();
-const channelNames = new Map<string, string>();
 const prevStates = new Map<string, PreviousVoiceState>();
 const loggedActivities = new Set<string>();
 const appNameCache = new Map<string, string>();
@@ -84,15 +83,7 @@ function resolveUserName(userId: string): string {
 }
 
 function resolveChannelName(channelId: string): string {
-    const cached = channelNames.get(channelId);
-    if (cached) return cached;
-    const ch = ChannelStore.getChannel(channelId);
-    if (ch?.name) {
-        const name = String(ch.name);
-        channelNames.set(channelId, name);
-        return name;
-    }
-    return channelId;
+    return String(ChannelStore.getChannel(channelId)?.name || channelId);
 }
 
 function formatElapsedTime(startMs: number | null, eventMs: number): string | null {
@@ -290,18 +281,6 @@ const settings = definePluginSettings({
 });
 
 function recordGuild(g: Record<string, any>): void {
-    if (Array.isArray(g?.channels)) {
-        for (const ch of g.channels) {
-            if (typeof ch?.id === "string" && typeof ch?.name === "string") channelNames.set(ch.id, ch.name);
-        }
-    }
-    if (Array.isArray(g?.members)) {
-        for (const m of g.members) {
-            if (typeof m?.user?.id === "string") {
-                userNames.set(m.user.id, m.nick || m.user.global_name || m.user.username || m.user.id);
-            }
-        }
-    }
     if (Array.isArray(g?.voice_states)) {
         for (const vs of g.voice_states) {
             if (typeof vs?.user_id === "string") {
@@ -392,7 +371,6 @@ definePlugin({
         active = false;
         blockedUsers.clear();
         userNames.clear();
-        channelNames.clear();
         prevStates.clear();
         loggedActivities.clear();
         appNameCache.clear();

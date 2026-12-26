@@ -56,16 +56,32 @@ function formatCount(value?: number): string {
     }
 }
 
+let voiceCounts: Map<string, number> | undefined;
+
+// Every guild is refreshed in one go at startup, so the voice states are only counted once per run.
+function voiceCount(guildId: string): number {
+    if (!voiceCounts) {
+        voiceCounts = new Map();
+        void Promise.resolve().then(() => voiceCounts = undefined);
+        const channels = new Map<string, string | undefined>();
+        for (const { channel_id: id } of VoiceStateStore.getAllVoiceStates()) {
+            if (!channels.has(id)) {
+                const channel = ChannelStore.getChannel(id);
+                channels.set(id, PermissionStore.can(PermissionsBits.VIEW_CHANNEL, channel) ? channel?.guild_id : undefined);
+            }
+            const guild = channels.get(id);
+            if (guild) voiceCounts.set(guild, (voiceCounts.get(guild) ?? 0) + 1);
+        }
+    }
+    return voiceCounts.get(guildId) ?? 0;
+}
+
 function getCounts(guildId: string) {
     const guild = GuildStore.getGuild(guildId);
     const live = counts.get(guildId);
     const total: number | undefined = live?.total ?? guild?.member_count ?? undefined;
     const online = live?.online ?? (typeof guild?.approximate_presence_count === "number" ? guild.approximate_presence_count : undefined);
-    const voice = settings.store.voiceActivity
-        ? ChannelStore.getChannels(guildId)
-            .filter(channel => (channel.type === 2 || channel.type === 13) && PermissionStore.can(PermissionsBits.VIEW_CHANNEL, channel))
-            .reduce((sum, channel) => sum + VoiceStateStore.getVoiceStatesForChannel(channel.id).length, 0)
-        : 0;
+    const voice = settings.store.voiceActivity ? voiceCount(guildId) : 0;
     return { total, online, voice };
 }
 

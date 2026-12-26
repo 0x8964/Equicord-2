@@ -49,7 +49,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "BetterSettings",
-    description: "Enhances your settings-menu-opening experience",
+    description: "Enhances your settings-menu-opening experience.",
     tags: ["Appearance", "Customisation", "Organisation"],
     authors: [Devs.Kyuuhachi],
     isVencord: true,

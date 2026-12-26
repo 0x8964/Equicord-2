@@ -74,7 +74,7 @@ function handleDeleteContext(event: Equicord.UiClickEvent): void {
 
 definePlugin({
     name: "FastDeleteChannels",
-    description: "Adds a trash icon to delete channels",
+    description: "Adds a trash icon to delete channels.",
     tags: ["Servers", "Utility"],
     authors: [Devs.thororen],
     settings,

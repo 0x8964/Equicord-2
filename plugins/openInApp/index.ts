@@ -22,7 +22,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "OpenInApp",
-    description: "Open links in their respective apps instead of your browser",
+    description: "Open links in their respective apps instead of your browser.",
     tags: ["Utility"],
     authors: [Devs.Ven, Devs.surgedevs],
     isVencord: true,

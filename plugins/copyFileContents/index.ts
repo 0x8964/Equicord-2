@@ -50,7 +50,7 @@ function flashCopiedFeedback(messageId: string | undefined): void {
 
 definePlugin({
     name: "CopyFileContents",
-    description: "Adds a button to text file attachments to copy their contents",
+    description: "Adds a button to text file attachments to copy their contents.",
     tags: ["Utility"],
     authors: [Devs.Obsidian, Devs.Nuckyz],
     isVencord: true,

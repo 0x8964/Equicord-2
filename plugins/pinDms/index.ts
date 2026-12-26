@@ -200,7 +200,7 @@ function channelRecipientIds(ch: Record<string, any> | undefined): string[] {
 }
 
 function findDmChannelForUser(userId: string): string | undefined {
-    const dm = ChannelStore.getChannels().find(ch => Number(ch?.type) === 1 && channelRecipientIds(ch).includes(userId));
+    const dm = ChannelStore.getDMChannelFromUserId(userId);
     return dm?.id ? String(dm.id) : undefined;
 }
 
@@ -274,7 +274,7 @@ async function migratePinsForUser(userId: string): Promise<void> {
 
 definePlugin({
     name: "PinDMs",
-    description: "Allows you to pin private channels to the top of your DM list. To pin/unpin or re-order pins, right click DMs",
+    description: "Allows you to pin private channels to the top of your DM list. To pin/unpin or re-order pins, right click DMs.",
     tags: ["Friends", "Organisation"],
     authors: [Devs.Ven, Devs.Aria],
     isVencord: true,

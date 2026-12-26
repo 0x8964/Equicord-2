@@ -70,7 +70,7 @@ function sendAudioLink(channelId: string, url: string, chLabel: string): void {
 
 definePlugin({
     name: "VoiceMessages",
-    description: "Allows you to send voice messages like on mobile. To do so, right click the upload button and click Send Voice Message",
+    description: "Allows you to send voice messages like on mobile. To do so, right click the upload button and click Send Voice Message.",
     tags: ["Voice"],
     authors: [Devs.Ven, Devs.Vap, Devs.Nickyux],
     isVencord: true,

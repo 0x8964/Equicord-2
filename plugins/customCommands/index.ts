@@ -406,7 +406,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "CustomCommands",
-    description: "Allows you to create custom slash commands / tags",
+    description: "Allows you to create custom slash commands / tags.",
     authors: [Devs.Ven, Devs.Luna],
     isVencord: true,
     tags: ["Commands", "Customisation", "Utility"],

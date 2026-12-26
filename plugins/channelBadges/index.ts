@@ -85,7 +85,7 @@ const cleanups: (() => void)[] = [];
 
 definePlugin({
     name: "ChannelBadges",
-    description: "Adds badges to channels based on their type",
+    description: "Adds badges to channels based on their type.",
     tags: ["Appearance", "Customisation", "Servers"],
     authors: [Devs.creations, Devs.thororen],
     settings,

@@ -21,7 +21,7 @@ function unmaskRedundantLinks(content: string): string {
 
 definePlugin({
     name: "NoMaskedUrlPaste",
-    description: "Pasting a link while having text selected will not paste as masked URL",
+    description: "Pasting a link while having text selected will not paste as masked URL.",
     authors: [Devs.CatNoir],
     isVencord: true,
     tags: ["Chat", "Utility"],

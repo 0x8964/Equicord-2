@@ -55,7 +55,7 @@ function showError(error: unknown) {
 
 definePlugin({
     name: "JumpToTop",
-    description: "Adds a button to jump to the first message in a channel",
+    description: "Adds a button to jump to the first message in a channel.",
     tags: ["Chat", "Utility"],
     authors: [Devs.Kaerion],
     isVencord: true,

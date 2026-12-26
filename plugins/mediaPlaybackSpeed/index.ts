@@ -53,7 +53,7 @@ function isVoiceMessageUrl(url: string): boolean {
 
 definePlugin({
     name: "MediaPlaybackSpeed",
-    description: "Allows changing the (default) playback speed of media embeds",
+    description: "Allows changing the (default) playback speed of media embeds.",
     tags: ["Chat", "Media"],
     authors: [Devs.D3SOX],
     settings,

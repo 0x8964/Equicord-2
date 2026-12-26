@@ -48,7 +48,7 @@ function parseSince(since: unknown): number | null {
 
 definePlugin({
     name: "SortFriends",
-    description: "Sorts friend requests by date of receipt",
+    description: "Sorts friend requests by date of receipt.",
     tags: ["Friends", "Organisation"],
     authors: [Devs.Megu, EquicordDevs.CallMeGii],
     isVencord: true,

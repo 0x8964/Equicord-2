@@ -47,7 +47,6 @@ const settings = definePluginSettings({
 
 let running = false;
 let premiumType = 0;
-const channelSlowmodes = new Map<string, number>();
 const activeTimers = new Set<number>();
 
 function findSplitIndex(content: string, limit: number, mode: SplitMode): number {
@@ -81,15 +80,6 @@ function splitMessage(content: string, limit: number, mode: SplitMode): string[]
     return chunks;
 }
 
-function recordChannels(channels: unknown): void {
-    if (!Array.isArray(channels)) return;
-    for (const ch of channels) {
-        if (ch && typeof ch.id === "string" && typeof ch.rate_limit_per_user === "number") {
-            channelSlowmodes.set(ch.id, ch.rate_limit_per_user);
-        }
-    }
-}
-
 function getSplitMode(): SplitMode {
     const val = settings.store.splitMode;
     return VALID_MODES.has(val as SplitMode) ? (val as SplitMode) : "newlines";
@@ -101,8 +91,6 @@ function getMessageLimit(): number {
 }
 
 function getChannelSlowmode(channelId: string): number {
-    const cached = channelSlowmodes.get(channelId);
-    if (cached !== undefined) return cached;
     const ch = ChannelStore.getChannel(channelId);
     return typeof ch?.rate_limit_per_user === "number" ? ch.rate_limit_per_user : 0;
 }
@@ -152,7 +140,6 @@ definePlugin({
 
     start() {
         running = true;
-        channelSlowmodes.clear();
         const me = UserStore.getCurrentUser();
         if (typeof me?.premium_type === "number") premiumType = me.premium_type;
     },
@@ -161,49 +148,18 @@ definePlugin({
         running = false;
         for (const id of activeTimers) clearTimeout(id);
         activeTimers.clear();
-        channelSlowmodes.clear();
         premiumType = 0;
     },
 
     gateway: {
-        READY(data: { user?: { premium_type?: number }; guilds?: { channels?: unknown[]; threads?: unknown[] }[] }) {
+        READY(data: { user?: { premium_type?: number } }) {
             if (typeof data?.user?.premium_type === "number") {
                 premiumType = data.user.premium_type;
-            }
-            if (Array.isArray(data?.guilds)) {
-                for (const g of data.guilds) {
-                    recordChannels(g?.channels);
-                    recordChannels(g?.threads);
-                }
             }
         },
         USER_UPDATE(data: { premium_type?: number }) {
             if (typeof data?.premium_type === "number") {
                 premiumType = data.premium_type;
-            }
-        },
-        GUILD_CREATE(data: { channels?: unknown[]; threads?: unknown[] }) {
-            recordChannels(data?.channels);
-            recordChannels(data?.threads);
-        },
-        CHANNEL_CREATE(data: { id?: string; rate_limit_per_user?: number }) {
-            if (typeof data?.id === "string" && typeof data.rate_limit_per_user === "number") {
-                channelSlowmodes.set(data.id, data.rate_limit_per_user);
-            }
-        },
-        CHANNEL_UPDATE(data: { id?: string; rate_limit_per_user?: number }) {
-            if (typeof data?.id === "string" && typeof data.rate_limit_per_user === "number") {
-                channelSlowmodes.set(data.id, data.rate_limit_per_user);
-            }
-        },
-        THREAD_CREATE(data: { id?: string; rate_limit_per_user?: number }) {
-            if (typeof data?.id === "string" && typeof data.rate_limit_per_user === "number") {
-                channelSlowmodes.set(data.id, data.rate_limit_per_user);
-            }
-        },
-        THREAD_UPDATE(data: { id?: string; rate_limit_per_user?: number }) {
-            if (typeof data?.id === "string" && typeof data.rate_limit_per_user === "number") {
-                channelSlowmodes.set(data.id, data.rate_limit_per_user);
             }
         },
     },

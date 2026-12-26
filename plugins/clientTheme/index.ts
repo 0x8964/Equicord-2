@@ -258,7 +258,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "ClientTheme",
-    description: "Recreation of the old client theme experiment. Add a color to your Discord client theme",
+    description: "Recreation of the old client theme experiment. Add a color to your Discord client theme.",
     tags: ["Appearance", "Customisation"],
     authors: [Devs.Nuckyz],
     isVencord: true,

@@ -104,7 +104,7 @@ function resolveFolderKey(event: Equicord.UiClickEvent): string {
 
 definePlugin({
     name: "CustomFolderIcons",
-    description: "Customize folder icons with any png",
+    description: "Customize folder icons with any png.",
     tags: ["Appearance", "Customisation", "Organisation"],
     authors: [Devs.sadan],
     settings,

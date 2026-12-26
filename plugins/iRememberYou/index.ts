@@ -230,7 +230,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "IRememberYou",
-    description: "Locally saves everyone you've been communicating with (including servers), in case of lose",
+    description: "Locally saves everyone you've been communicating with (including servers), in case of lose.",
     authors: [EquicordDevs.zoodogood, EquicordDevs.keircn, EquicordDevs.tt],
     tags: ["Chat", "Servers"],
     settings,

@@ -90,12 +90,7 @@ function togglePopoutChannel(channelId: string): void {
 }
 
 function findDmChannelId(userId: string): string | undefined {
-    const existing = ChannelStore.getChannels().find(ch => {
-        if (ch?.type !== 1) return false;
-        const recipients: any[] = Array.isArray(ch.recipients) ? ch.recipients : [];
-        const recipientIds: string[] = Array.isArray(ch.recipient_ids) ? ch.recipient_ids.map(String) : [];
-        return recipientIds.includes(userId) || recipients.some(r => String(r?.id) === userId);
-    });
+    const existing = ChannelStore.getDMChannelFromUserId(userId);
     return existing?.id ? String(existing.id) : undefined;
 }
 

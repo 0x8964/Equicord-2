@@ -23,7 +23,6 @@ const INROLE_CSS = `.vc-inrole-member-list {
     margin-left: auto;
 }`;
 
-const channelToGuild = new Map<string, string>();
 const guildRoles = new Map<string, Map<string, string>>(); // guildId -> (roleId -> roleName)
 const guildMembers = new Map<string, Map<string, { name: string; roles: string[]; }>>();
 const cleanups: Array<() => void> = [];
@@ -43,11 +42,6 @@ function recordMember(guildId: string, m: Record<string, any>): void {
 
 function recordGuild(g: Record<string, any>): void {
     if (typeof g?.id !== "string") return;
-    if (Array.isArray(g.channels)) {
-        for (const ch of g.channels) {
-            if (typeof ch?.id === "string") channelToGuild.set(ch.id, g.id);
-        }
-    }
     if (Array.isArray(g.roles)) {
         let map = guildRoles.get(g.id);
         if (!map) {
@@ -65,24 +59,12 @@ function recordGuild(g: Record<string, any>): void {
 
 function hydrateFromStores(): void {
     for (const g of GuildStore.getGuilds()) recordGuild(g);
-    for (const ch of ChannelStore.getChannels()) {
-        if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
-            channelToGuild.set(ch.id, ch.guild_id);
-        }
-    }
 }
 
 function resolveGuildId(channelId?: string, explicitGuildId?: string): string | undefined {
     if (explicitGuildId) return explicitGuildId;
-    if (!channelId) return undefined;
-    const fromMap = channelToGuild.get(channelId);
-    if (fromMap) return fromMap;
-    const ch = ChannelStore.getChannel(channelId);
-    if (typeof ch?.guild_id === "string") {
-        channelToGuild.set(channelId, ch.guild_id);
-        return ch.guild_id;
-    }
-    return undefined;
+    const guildId = channelId ? ChannelStore.getChannel(channelId)?.guild_id : undefined;
+    return typeof guildId === "string" ? guildId : undefined;
 }
 
 function getRolesMap(guildId: string): Map<string, string> {
@@ -239,7 +221,7 @@ const messageContextMenuPatch: NavContextMenuPatchCallback = (children, { channe
 
 definePlugin({
     name: "InRole",
-    description: "Know who is in a role with the role context menu or /inrole command (read plugin info!)",
+    description: "Know who is in a role with the role context menu or /inrole command (read plugin info!).",
     authors: [Devs.nin0dev],
     tags: ["Commands", "Roles"],
 
@@ -274,7 +256,6 @@ definePlugin({
 
     stop() {
         for (const off of cleanups.splice(0)) off();
-        channelToGuild.clear();
         guildRoles.clear();
         guildMembers.clear();
     },
@@ -287,14 +268,6 @@ definePlugin({
         },
         GUILD_CREATE(g: Record<string, any>) {
             recordGuild(g);
-        },
-        CHANNEL_CREATE(ch: Record<string, any>) {
-            if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
-                channelToGuild.set(ch.id, ch.guild_id);
-            }
-        },
-        CHANNEL_DELETE(ch: Record<string, any>) {
-            if (typeof ch?.id === "string") channelToGuild.delete(ch.id);
         },
         GUILD_ROLE_CREATE(data: { guild_id?: string; role?: { id?: string; name?: string; }; }) {
             if (typeof data?.guild_id !== "string" || typeof data?.role?.id !== "string" || typeof data?.role?.name !== "string") return;

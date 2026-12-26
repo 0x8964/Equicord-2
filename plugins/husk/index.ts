@@ -46,7 +46,7 @@ let removePopover: (() => void) | null = null;
 
 definePlugin({
     name: "Husk",
-    description: "Adds Husk button (check settings to change used emoji)",
+    description: "Adds Husk button (check settings to change used emoji).",
     tags: ["Emotes", "Fun"],
     authors: [Devs.nin0dev],
     settings,

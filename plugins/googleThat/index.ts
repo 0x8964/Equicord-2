@@ -67,7 +67,7 @@ function formatSearchLink(input: string): string {
 
 definePlugin({
     name: "GoogleThat",
-    description: "Adds a command to send a internet search link",
+    description: "Adds a command to send a internet search link.",
     authors: [Devs.Samwich, EquicordDevs.KrystalSkull],
     tags: ["Commands", "Utility"],
     settings,

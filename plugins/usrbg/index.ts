@@ -21,7 +21,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "USRBG",
-    description: "Displays user banners from USRBG, allowing anyone to get a banner without Nitro",
+    description: "Displays user banners from USRBG, allowing anyone to get a banner without Nitro.",
     tags: ["Appearance", "Customisation"],
     authors: [Devs.AutumnVN, Devs.katlyn, Devs.pylix, Devs.TheKodeToad],
     isVencord: true,

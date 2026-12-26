@@ -73,7 +73,7 @@ function handlePollVoteDelta(data: { channel_id?: string; message_id?: string; a
 
 definePlugin({
     name: "BetterPollDetails",
-    description: "Shows poll percentages and vote counts before voting or expiration without disabling the ability to vote",
+    description: "Shows poll percentages and vote counts before voting or expiration without disabling the ability to vote.",
     authors: [EquicordDevs.lethied],
     tags: ["Chat", "Utility"],
 

@@ -18,7 +18,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "Equissant",
-    description: "Crossant every specified amount of clicks :trolley:",
+    description: "Crossant every specified amount of clicks :trolley:.",
     tags: ["Fun"],
     authors: [Devs.SomeAspy, Devs.thororen],
     settings,

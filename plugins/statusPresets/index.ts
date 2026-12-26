@@ -226,7 +226,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "StatusPresets",
-    description: "Allows you to remember your statuses and set them later",
+    description: "Allows you to remember your statuses and set them later.",
     authors: [Devs.iamme],
     tags: ["Activity", "Utility"],
     settings,

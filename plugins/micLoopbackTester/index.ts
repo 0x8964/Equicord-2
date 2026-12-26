@@ -18,7 +18,7 @@ function syncButton(): void {
 
 definePlugin({
     name: "MicLoopbackTester",
-    description: "Adds mic loopback test icon to the user panel",
+    description: "Adds mic loopback test icon to the user panel.",
     tags: ["Utility", "Voice"],
     authors: [EquicordDevs.benjii],
 

@@ -21,7 +21,7 @@ function disableVideoInState(state: any): boolean {
 
 definePlugin({
     name: "DisableCameras",
-    description: "Disables cameras in a call by default",
+    description: "Disables cameras in a call by default.",
     tags: ["Appearance", "Customisation", "Media", "Privacy"],
     authors: [Devs.Joona],
 

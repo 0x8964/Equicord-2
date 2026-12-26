@@ -53,7 +53,7 @@ function getOrderedChannelMessageIds(channelId: string): string[] {
 
 definePlugin({
     name: "BetterPlusReacts",
-    description: "The amount of plus before :emoji: is the message to add it to",
+    description: "The amount of plus before :emoji: is the message to add it to.",
     authors: [Devs.Joona],
     tags: ["Chat", "Emotes"],
 

@@ -70,7 +70,7 @@ migratePluginSetting("HideChatButtons", "open", "Open");
 migratePluginSetting("HideChatButtons", "color", "Color");
 definePlugin({
     name: "HideChatButtons",
-    description: "Able to hide the chat buttons",
+    description: "Able to hide the chat buttons.",
     tags: ["Chat", "Utility"],
     authors: [Devs.iamme],
     settings,

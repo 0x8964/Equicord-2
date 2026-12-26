@@ -29,7 +29,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "TypingTweaks",
-    description: "Show avatars and role colours in the typing indicator",
+    description: "Show avatars and role colours in the typing indicator.",
     tags: ["Appearance", "Customisation"],
     authors: [Devs.zt, Devs.sadan, EquicordDevs.MrDiamond],
     isVencord: true,

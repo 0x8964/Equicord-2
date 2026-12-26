@@ -37,7 +37,6 @@ let didSpoofPremium = false;
 let capturedRealPremium = false;
 const guildEmojis = new Map<string, Map<string, CachedEmojiInfo>>();
 const emojiById = new Map<string, CachedEmojiInfo>();
-const channelToGuild = new Map<string, string>();
 const stickerInfo = new Map<string, CachedStickerInfo>();
 
 const settings = definePluginSettings({
@@ -138,7 +137,7 @@ function formatHyperlink(name: string, url: string, useHyperlink: boolean): stri
 
 function rewriteEmojis(channelId: string, content: string): string {
     if (!settings.store.enableEmojiBypass) return content;
-    const guildId = channelToGuild.get(channelId) ?? ChannelStore.getChannel(channelId)?.guild_id;
+    const guildId = ChannelStore.getChannel(channelId)?.guild_id;
     const localEmojis = guildId ? guildEmojis.get(guildId) : undefined;
     const size = Number(settings.store.emojiSize) || DEFAULT_EMOJI_SIZE;
     const channel = ChannelStore.getChannel(channelId);
@@ -325,11 +324,6 @@ function recordGuildStickers(guildId: string, stickers: any[]): void {
 
 function recordGuild(g: Record<string, any>): void {
     if (typeof g?.id !== "string") return;
-    if (Array.isArray(g.channels)) {
-        for (const ch of g.channels) {
-            if (typeof ch?.id === "string") channelToGuild.set(ch.id, g.id);
-        }
-    }
     const emojis = Array.isArray(g.emojis)
         ? g.emojis
         : Array.isArray(g.partial_updates?.emojis)
@@ -363,7 +357,7 @@ function markSoundboardAvailable(data: any): boolean {
 
 definePlugin({
     name: "FakeNitro",
-    description: "Allows you to send fake emojis/stickers, use nitro themes, and stream in nitro quality",
+    description: "Allows you to send fake emojis/stickers, use nitro themes, and stream in nitro quality.",
     authors: [Devs.Arjix, Devs.D3SOX, Devs.Ven, Devs.fawn, Devs.captain, Devs.Nuckyz, Devs.AutumnVN, Devs.sadan],
     isVencord: true,
     tags: ["Emotes", "Appearance", "Customisation", "Chat"],
@@ -382,11 +376,6 @@ definePlugin({
             }
         }
         for (const g of GuildStore.getGuilds()) recordGuild(g);
-        for (const ch of ChannelStore.getChannels()) {
-            if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
-                channelToGuild.set(ch.id, ch.guild_id);
-            }
-        }
     },
 
     stop() {
@@ -396,7 +385,6 @@ definePlugin({
         capturedRealPremium = originalPremiumType !== null;
         guildEmojis.clear();
         emojiById.clear();
-        channelToGuild.clear();
         stickerInfo.clear();
     },
 
@@ -419,9 +407,6 @@ definePlugin({
             for (const [sid, info] of stickerInfo) {
                 if (info.guild_id === g.id) stickerInfo.delete(sid);
             }
-            for (const [cid, gid] of channelToGuild) {
-                if (gid === g.id) channelToGuild.delete(cid);
-            }
         },
         GUILD_EMOJIS_UPDATE(data: { guild_id?: string; emojis?: any[]; }) {
             if (typeof data?.guild_id === "string" && Array.isArray(data.emojis)) {
@@ -432,14 +417,6 @@ definePlugin({
             if (typeof data?.guild_id === "string" && Array.isArray(data.stickers)) {
                 recordGuildStickers(data.guild_id, data.stickers);
             }
-        },
-        CHANNEL_CREATE(ch: { id?: string; guild_id?: string; }) {
-            if (typeof ch?.id === "string" && typeof ch?.guild_id === "string") {
-                channelToGuild.set(ch.id, ch.guild_id);
-            }
-        },
-        CHANNEL_DELETE(ch: { id?: string; }) {
-            if (typeof ch?.id === "string") channelToGuild.delete(ch.id);
         },
     },
 
@@ -520,7 +497,7 @@ definePlugin({
         if (!Array.isArray(ids) || ids.length === 0) return;
 
         const channelId = chMatch[1];
-        const currentGuildId = channelToGuild.get(channelId) ?? ChannelStore.getChannel(channelId)?.guild_id;
+        const currentGuildId = ChannelStore.getChannel(channelId)?.guild_id;
         const size = Number(settings.store.stickerSize) || DEFAULT_STICKER_SIZE;
         const channel = ChannelStore.getChannel(channelId);
         const hasExternalStickerPerms = !channel || channel.type === 1 || channel.type === 3 || PermissionStore.can(PermissionsBits.USE_EXTERNAL_STICKERS, channel);

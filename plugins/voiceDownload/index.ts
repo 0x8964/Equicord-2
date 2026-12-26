@@ -30,7 +30,7 @@ let removePopover: (() => void) | null = null;
 
 definePlugin({
     name: "VoiceDownload",
-    description: "Adds a download to voice messages. (Opens a new browser tab)",
+    description: "Adds a download to voice messages. (Opens a new browser tab).",
     tags: ["Voice", "Media"],
     authors: [Devs.puv],
     isVencord: true,

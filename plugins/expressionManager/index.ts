@@ -360,7 +360,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "ExpressionManager",
-    description: "Clone Emotes & Stickers. Adds context menu options to quickly clone, edit, or delete them. Also adds Copy & Save options for stickers",
+    description: "Clone Emotes & Stickers. Adds context menu options to quickly clone, edit, or delete them. Also adds Copy & Save options for stickers.",
     tags: ["Emotes", "Servers"],
     authors: [Devs.Ven, Devs.Nuckyz, Devs.scattagain, Devs.sadan],
     isVencord: true,

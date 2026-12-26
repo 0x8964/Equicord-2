@@ -88,7 +88,7 @@ function parseAnimaleseSounds(text: string): string[] {
 
 definePlugin({
     name: "Animalese",
-    description: "Plays animal crossing animalese for every message sent (they yap a lot)",
+    description: "Plays animal crossing animalese for every message sent (they yap a lot).",
     tags: ["Customisation", "Fun"],
     authors: [EquicordDevs.ryanamay, EquicordDevs.Mocha],
     settings,

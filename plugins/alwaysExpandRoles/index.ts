@@ -13,7 +13,7 @@ const settings = definePluginSettings({
 
 definePlugin({
     name: "AlwaysExpandRoles",
-    description: "Always expands the role list in profile popouts",
+    description: "Always expands the role list in profile popouts.",
     tags: ["Appearance", "Roles"],
     authors: [Devs.surgedevs],
     isVencord: true,

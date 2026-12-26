@@ -59,7 +59,7 @@ function seedCachedPins(): void {
 
 definePlugin({
     name: "PinIcon",
-    description: "Adds a pin icon to pinned messages",
+    description: "Adds a pin icon to pinned messages.",
     tags: ["Appearance", "Chat"],
     authors: [Devs.iamme],
 

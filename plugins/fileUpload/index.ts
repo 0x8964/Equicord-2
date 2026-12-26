@@ -740,7 +740,7 @@ function handleChatButtonClick(event: Equicord.UiClickEvent): void {
 
 definePlugin({
     name: "FileUpload",
-    description: "Upload files to hosting services like Zipline, Nest, S3, and WebDAV",
+    description: "Upload files to hosting services like Zipline, Nest, S3, and WebDAV.",
     tags: ["Media"],
     authors: [Devs.creations, EquicordDevs.keircn, Devs.ScattrdBlade],
     settings,

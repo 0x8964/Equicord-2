@@ -1,16 +1,14 @@
 import { addContextMenuItem, updateContextMenuItem } from "@api/ContextMenu";
 import { updateMessage } from "@api/MessageUpdater";
 import { definePluginSettings } from "@api/Settings";
-import { ChannelStore, GuildStore, MessageStore, UserStore } from "@api/Stores";
+import { ChannelStore, MessageStore, PermissionStore, UserStore } from "@api/Stores";
 import { registerStyle } from "@api/Styles";
-import { Devs, EquicordDevs } from "@utils/constants";
+import { Devs, EquicordDevs, PermissionsBits } from "@utils/constants";
 import { openModal } from "@utils/modal";
 import { getDebugInfo, showToast } from "@utils/native";
 import definePlugin, { OptionType } from "@utils/types";
 
 const EPHEMERAL = 64;
-const ADMINISTRATOR = 1n << 3n;
-const MANAGE_MESSAGES = 1n << 13n;
 const VENBOT_USER_ID = "1017176847865352332";
 const EQUIBOT_USER_ID = "1243063117852835941";
 const VC_SUPPORT_CATEGORY_ID = "1108135649699180705";
@@ -405,18 +403,11 @@ interface CachedMessage {
     deletedAttachmentIds: Set<string>;
 }
 
-interface ChannelMeta {
-    guildId?: string;
-    parentId?: string;
-}
-
 let removeStyle: (() => void) | null = null;
 const cleanups: (() => void)[] = [];
 let selfId: string | null = null;
 const cache = new Map<string, CachedMessage>();
 const nonces = new Map<string, string>();
-const channels = new Map<string, ChannelMeta>();
-const selfRolesByGuild = new Map<string, Set<string>>();
 const disabledDiffMessages = new Set<string>();
 
 function applyDeleteStyle(): void {
@@ -536,113 +527,16 @@ function getSelfId(): string | null {
     return selfId ?? (typeof UserStore.getCurrentUser()?.id === "string" ? UserStore.getCurrentUser()!.id : null);
 }
 
-function toBigInt(val: unknown): bigint {
-    if (typeof val === "bigint") return val;
-    if (typeof val === "number" && Number.isFinite(val)) return BigInt(Math.trunc(val));
-    if (typeof val === "string" && /^\d+$/.test(val)) return BigInt(val);
-    return 0n;
-}
-
-function recordGuildSelfRoles(g: Record<string, any>, myId?: string | null, mergedMembers?: any[]): void {
-    const gId = typeof g?.id === "string" ? g.id : "";
-    const uid = myId || getSelfId();
-    if (!gId || !uid) return;
-    let member: any;
-    if (Array.isArray(mergedMembers)) {
-        member = mergedMembers.find(m => String(m?.user_id ?? m?.user?.id ?? "") === uid);
-        if (!member && mergedMembers.length === 1 && Array.isArray(mergedMembers[0]?.roles) && !mergedMembers[0]?.user_id && !mergedMembers[0]?.user?.id) {
-            member = mergedMembers[0];
-        }
-    }
-    if (!member && Array.isArray(g.members)) {
-        member = g.members.find((m: any) => String(m?.user?.id ?? m?.user_id ?? "") === uid);
-    }
-    if (member && Array.isArray(member.roles)) {
-        selfRolesByGuild.set(gId, new Set(member.roles.map(String)));
-    }
-}
-
-function canManageMessagesInChannel(channelId: string, myId: string): boolean {
+function canManageMessagesInChannel(channelId: string): boolean {
     const ch = ChannelStore.getChannel(channelId);
-    if (ch?.type === 1 || ch?.type === 3) return false;
-    const guildId = typeof ch?.guild_id === "string" ? ch.guild_id : getChannelMeta(channelId).guildId;
-    if (!guildId) return false;
-
-    const guild = GuildStore.getGuild(guildId);
-    if (!guild) return true;
-    if (String(guild.owner_id ?? "") === myId) return true;
-
-    let memberRoleIds = selfRolesByGuild.get(guildId);
-    if (!memberRoleIds && Array.isArray(guild.members)) {
-        const selfMember = guild.members.find((m: any) => String(m?.user?.id ?? m?.user_id ?? "") === myId);
-        if (selfMember && Array.isArray(selfMember.roles)) {
-            memberRoleIds = new Set(selfMember.roles.map(String));
-            selfRolesByGuild.set(guildId, memberRoleIds);
-        }
-    }
-    if (!memberRoleIds) return true;
-
-    const guildRoles: any[] = Array.isArray(guild.roles) ? guild.roles : [];
-    const everyoneRole = guildRoles.find(r => String(r?.id ?? "") === guildId);
-    let perms = everyoneRole ? toBigInt(everyoneRole.permissions) : 0n;
-    for (const r of guildRoles) {
-        if (r?.id && memberRoleIds.has(String(r.id))) {
-            perms |= toBigInt(r.permissions);
-        }
-    }
-    if ((perms & ADMINISTRATOR) !== 0n) return true;
-
-    const overwrites: any[] = Array.isArray(ch?.permission_overwrites) ? ch.permission_overwrites : [];
-    const everyoneOw = overwrites.find(ow => ow && String(ow.id ?? "") === guildId);
-    if (everyoneOw) {
-        perms &= ~toBigInt(everyoneOw.deny);
-        perms |= toBigInt(everyoneOw.allow);
-    }
-    let roleDeny = 0n;
-    let roleAllow = 0n;
-    for (const ow of overwrites) {
-        if (!ow) continue;
-        const owId = String(ow.id ?? "");
-        if (owId && owId !== guildId && (ow.type === 0 || ow.type === "role" || ow.type === undefined) && memberRoleIds.has(owId)) {
-            roleDeny |= toBigInt(ow.deny);
-            roleAllow |= toBigInt(ow.allow);
-        }
-    }
-    perms &= ~roleDeny;
-    perms |= roleAllow;
-
-    const userOw = overwrites.find(
-        ow => ow && String(ow.id ?? "") === myId && (ow.type === 1 || ow.type === "member" || ow.type === undefined),
-    );
-    if (userOw) {
-        perms &= ~toBigInt(userOw.deny);
-        perms |= toBigInt(userOw.allow);
-    }
-
-    return (perms & MANAGE_MESSAGES) !== 0n;
+    if (!ch?.guild_id) return false;
+    const perms = PermissionStore.computePermissions(ch);
+    return perms === undefined || (perms & PermissionsBits.MANAGE_MESSAGES) !== 0n;
 }
 
 function isMleEnabled(): boolean {
     const enabled = getDebugInfo?.()?.enabledPlugins;
     return Array.isArray(enabled) && enabled.includes("MessageLoggerEnhanced");
-}
-
-function recordChannel(ch: Record<string, any>, guildId?: string): void {
-    if (!ch || typeof ch.id !== "string") return;
-    channels.set(ch.id, {
-        guildId: typeof ch.guild_id === "string" ? ch.guild_id : guildId,
-        parentId: typeof ch.parent_id === "string" ? ch.parent_id : undefined,
-    });
-}
-
-function getChannelMeta(channelId: string): ChannelMeta {
-    const cached = channels.get(channelId);
-    if (cached) return cached;
-    const ch = ChannelStore.getChannel(channelId);
-    return {
-        guildId: typeof ch?.guild_id === "string" ? ch.guild_id : undefined,
-        parentId: typeof ch?.parent_id === "string" ? ch.parent_id : undefined,
-    };
 }
 
 function putCached(msg: CachedMessage): void {
@@ -706,9 +600,9 @@ function shouldIgnore(
     if (myId && isEdit && settings.store.ignoreSelfEdits && msg.authorId === myId) return true;
     if (hasId(settings.store.ignoreUsers, msg.authorId)) return true;
 
-    const meta = getChannelMeta(msg.channelId);
-    const guildId = msg.guildId ?? meta.guildId;
-    const parentId = meta.parentId;
+    const channel = ChannelStore.getChannel(msg.channelId);
+    const guildId = msg.guildId ?? channel?.guild_id;
+    const parentId: string | undefined = channel?.parent_id;
 
     if (hasId(settings.store.ignoreChannels, msg.channelId)) return true;
     if (hasId(settings.store.ignoreChannels, parentId)) return true;
@@ -971,32 +865,19 @@ definePlugin({
     start() {
         cache.clear();
         nonces.clear();
-        channels.clear();
-        selfRolesByGuild.clear();
         disabledDiffMessages.clear();
         const me = UserStore.getCurrentUser();
         selfId = typeof me?.id === "string" ? me.id : null;
-        for (const g of GuildStore.getGuilds()) recordGuildSelfRoles(g, selfId);
         applyDeleteStyle();
 
         const onClearChannel = (event: Equicord.UiClickEvent, forceUserContext = false) => {
             const isUserContext = forceUserContext || event.target === "user-context";
             if (isUserContext) {
                 if (!event.userId) return;
-                const dmChannelIds = new Set<string>();
-                for (const ch of ChannelStore.getChannels()) {
-                    if (
-                        ch?.type === 1
-                        && ch?.id
-                        && (ch.recipient_ids?.includes(event.userId)
-                            || ch.recipients?.some((u: any) => String(u?.id ?? "") === event.userId))
-                    ) {
-                        dmChannelIds.add(String(ch.id));
-                    }
-                }
+                const dmChannelId = ChannelStore.getDMChannelFromUserId(event.userId)?.id;
                 let cleared = 0;
                 for (const entry of [...cache.values()]) {
-                    const matchesUser = entry.authorId === event.userId || dmChannelIds.has(entry.channelId);
+                    const matchesUser = entry.authorId === event.userId || entry.channelId === dmChannelId;
                     if (matchesUser && doesHaveHistory(entry)) {
                         clearMessageHistory(entry);
                         cleared++;
@@ -1107,10 +988,8 @@ definePlugin({
                 after: ["Mark as Read", "Mark As Read"],
                 render({ userId }) {
                     if (!userId) return null;
-                    const dmChannelIds = new Set(ChannelStore.getChannels()
-                        .filter((ch: any) => ch?.type === 1 && (ch.recipient_ids?.includes(userId) || ch.recipients?.some((u: any) => String(u?.id ?? "") === userId)))
-                        .map((ch: any) => String(ch.id)));
-                    return [...cache.values()].some(entry => (entry.authorId === userId || dmChannelIds.has(entry.channelId)) && doesHaveHistory(entry)) ? {} : null;
+                    const dmChannelId = ChannelStore.getDMChannelFromUserId(userId)?.id;
+                    return [...cache.values()].some(entry => (entry.authorId === userId || entry.channelId === dmChannelId) && doesHaveHistory(entry)) ? {} : null;
                 },
                 onClick(event) {
                     onClearChannel(event, true);
@@ -1138,55 +1017,21 @@ definePlugin({
         }
         cache.clear();
         nonces.clear();
-        channels.clear();
-        selfRolesByGuild.clear();
         disabledDiffMessages.clear();
         selfId = null;
     },
 
     gateway: {
-        READY(data: { user?: { id?: string }; guilds?: Record<string, any>[]; merged_members?: any[][] }) {
+        READY(data: { user?: { id?: string } }) {
             cache.clear();
             nonces.clear();
-            channels.clear();
-            selfRolesByGuild.clear();
             disabledDiffMessages.clear();
             selfId = null;
             if (typeof data?.user?.id === "string") selfId = data.user.id;
-            if (Array.isArray(data?.guilds)) {
-                const mergedMembers = Array.isArray(data.merged_members) ? data.merged_members : [];
-                for (let i = 0; i < data.guilds.length; i++) {
-                    const g = data.guilds[i];
-                    recordGuildSelfRoles(g, selfId, Array.isArray(mergedMembers[i]) ? mergedMembers[i] : undefined);
-                    if (Array.isArray(g?.channels)) {
-                        for (const ch of g.channels) recordChannel(ch, g.id);
-                    }
-                }
-            }
             // Refresh remove-history label once all plugins are loaded so MLE detection is accurate.
             updateContextMenuItem("message", "ml-remove-history", {
                 label: isMleEnabled() ? "Remove Message (Temporary)" : "Clear Message History",
             });
-        },
-        GUILD_CREATE(g: Record<string, any>) {
-            recordGuildSelfRoles(g);
-            if (Array.isArray(g?.channels)) {
-                for (const ch of g.channels) recordChannel(ch, g.id);
-            }
-        },
-        GUILD_DELETE(g: { id?: string }) {
-            if (typeof g?.id === "string") selfRolesByGuild.delete(g.id);
-        },
-        GUILD_MEMBER_UPDATE(m: Record<string, any>) {
-            const gId = typeof m?.guild_id === "string" ? m.guild_id : "";
-            const uid = String(m?.user?.id ?? m?.user_id ?? "");
-            const myId = getSelfId();
-            if (gId && myId && uid === myId && Array.isArray(m?.roles)) {
-                selfRolesByGuild.set(gId, new Set(m.roles.map(String)));
-            }
-        },
-        CHANNEL_CREATE(ch: Record<string, any>) {
-            recordChannel(ch);
         },
         "equicord:extension-click"(payload: { slot?: string; messageId?: string }) {
             if (payload?.slot !== "message_edit_history" || !payload.messageId) return;
@@ -1292,7 +1137,7 @@ definePlugin({
             if (!prev) return;
             if (!prev.authorId) {
                 const myId = getSelfId();
-                if (myId && !canManageMessagesInChannel(data.channelId, myId)) {
+                if (myId && !canManageMessagesInChannel(data.channelId)) {
                     prev.authorId = myId;
                 }
             }

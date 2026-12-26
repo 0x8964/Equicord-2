@@ -99,7 +99,7 @@ function matchCase(text: string, like: string) {
 
 definePlugin({
     name: "PolishWording",
-    description: "Tweaks your messages to make them look nicer and have better grammar. See settings",
+    description: "Tweaks your messages to make them look nicer and have better grammar. See settings.",
     authors: [Devs.Samwich, EquicordDevs.WKoA],
     tags: ["Chat"],
     settings,

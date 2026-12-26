@@ -6,7 +6,7 @@ let removeStyle: (() => void) | null = null;
 
 definePlugin({
     name: "ReplyTimestamp",
-    description: "Shows a timestamp on replied-message previews",
+    description: "Shows a timestamp on replied-message previews.",
     tags: ["Chat", "Appearance"],
     authors: [Devs.Kyuuhachi],
     isVencord: true,

@@ -119,6 +119,8 @@ There are no Flux stores to read, so the loader keeps its own copy of the client
 
 - It only knows the members the gateway sent or Phoenix cached, not every member of a guild, and the last 50 messages per channel it saw, not the history Phoenix loads.
 - `PermissionStore.can` and `PermissionStore.computePermissions` apply Discord's rules from that copy: roles, the channel's overwrites (a thread uses its parent's), administrator and owner.
+- Roles, emojis, stickers, members and channel ids of a guild are parsed when a plugin first reads them, so `GuildStore.getGuild(id)?.name` is cheap and `.members` is not. For one member use `GuildMemberStore.getMember(guildId, userId)`, for a direct message `ChannelStore.getDMChannelFromUserId(userId)`, for all private channels `ChannelStore.getPrivateChannels()`. `ChannelStore.getChannels()` without a guild returns every channel and can take tens of milliseconds, so keep it out of event handlers and menus.
+- The payload of a large gateway event, like `READY` or `GUILD_CREATE`, is split the same way. Change it in place and return it, so the fields you did not read are passed on without parsing them.
 - `getCachedUser` asks Phoenix's own user cache first on Windows, then this copy.
 
 `dispatchGatewayEvent(event, data)` makes Phoenix take in an event as if the gateway had sent it, only in this client, like a bot message only you see or a local edit. Phoenix takes it in on its gateway thread with the next frame or within half a second, whichever comes first. Nothing is sent to Discord for it. Plugins and the state copy see it like any other event. Only message, reaction, typing and presence events are taken.

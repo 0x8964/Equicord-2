@@ -177,7 +177,7 @@ let removePopover: (() => void) | null = null;
 
 definePlugin({
     name: "UnitConverter",
-    description: "Converts metric units to Imperial units and vice versa",
+    description: "Converts metric units to Imperial units and vice versa.",
     tags: ["Utility"],
     authors: [Devs.sadan],
     settings,

@@ -65,7 +65,7 @@ function improveGifAlt(msg: Record<string, any>): boolean {
 
 definePlugin({
     name: "BetterGifAltText",
-    description: "Change GIF alt text from simply being 'GIF' to containing the gif tags / filename",
+    description: "Change GIF alt text from simply being 'GIF' to containing the gif tags / filename.",
     authors: [Devs.Ven],
     isVencord: true,
     tags: ["Media", "Accessibility", "Customisation"],
