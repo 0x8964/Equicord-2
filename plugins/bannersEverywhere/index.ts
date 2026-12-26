@@ -31,7 +31,7 @@ const settings = definePluginSettings({
         default: false,
     },
     preferNameplate: {
-        description: "prefer nameplate over banner",
+        description: "Prefer nameplate over banner",
         type: OptionType.BOOLEAN,
         default: false,
     },

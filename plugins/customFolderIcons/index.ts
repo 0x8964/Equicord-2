@@ -77,7 +77,7 @@ const settings = definePluginSettings({
     folderIcons: {
         type: OptionType.COMPONENT,
         hidden: true,
-        description: "folder icon settings",
+        description: "Folder icon settings",
         render(): Equicord.UiNode {
             return {
                 type: "text",

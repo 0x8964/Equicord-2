@@ -11,14 +11,14 @@ let removeProvider: (() => void) | undefined;
 const settings = definePluginSettings({
     amount: {
         type: OptionType.NUMBER,
-        description: "amount of clicks to trigger crossant",
+        description: "Amount of clicks to trigger croissant",
         default: 10,
     },
 });
 
 definePlugin({
     name: "Equissant",
-    description: "Crossant every specified amount of clicks :trolley:.",
+    description: "Croissant every specified amount of clicks :trolley:.",
     tags: ["Fun"],
     authors: [Devs.SomeAspy, Devs.thororen],
     settings,

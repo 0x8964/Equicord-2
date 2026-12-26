@@ -13,7 +13,7 @@ let running = false;
 const settings = definePluginSettings({
     myUnits: {
         type: OptionType.SELECT,
-        description: "the units you use and want things converted to. defaults to imperial",
+        description: "The units you use and want things converted to. Defaults to imperial",
         options: [
             { default: true, label: "Imperial", value: "imperial" },
             { label: "Metric", value: "metric" },

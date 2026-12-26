@@ -12,12 +12,12 @@ const settings = definePluginSettings({
     },
     friendDirectMessagesShowMembers: {
         type: OptionType.BOOLEAN,
-        description: "Show a list of other members in the voice channel when recieving a DM notification of your friend joining a voice channel",
+        description: "Show a list of other members in the voice channel when receiving a DM notification of your friend joining a voice channel",
         default: true,
     },
     friendDirectMessagesShowMemberCount: {
         type: OptionType.BOOLEAN,
-        description: "Show the count of other members in the voice channel when recieving a DM notification of your friend joining a voice channel",
+        description: "Show the count of other members in the voice channel when receiving a DM notification of your friend joining a voice channel",
         default: false,
     },
     friendDirectMessagesSelf: {

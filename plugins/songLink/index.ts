@@ -183,7 +183,7 @@ function handleResolveCommand(channelId: string, url: string) {
 const settings = definePluginSettings({
     servicesSettings: {
         type: OptionType.CUSTOM,
-        description: "settings for services",
+        description: "Settings for services",
         default: DEFAULT_SERVICES,
     },
     userCountry: {

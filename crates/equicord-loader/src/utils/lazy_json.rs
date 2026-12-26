@@ -94,10 +94,11 @@ impl LazyObject {
     }
 }
 
-/// JSON text that is split once, when someone first asks for its fields.
+/// JSON text that is split once, when someone first asks for its fields. Clones share the split.
+#[derive(Clone)]
 pub struct LazyText {
     text: Arc<str>,
-    split: OnceLock<Option<Arc<LazyObject>>>,
+    split: Arc<OnceLock<Option<Arc<LazyObject>>>>,
 }
 
 impl LazyText {
@@ -112,7 +113,7 @@ impl From<Box<str>> for LazyText {
     fn from(text: Box<str>) -> Self {
         LazyText {
             text: text.into(),
-            split: OnceLock::new(),
+            split: Arc::default(),
         }
     }
 }

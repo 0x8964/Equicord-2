@@ -5,7 +5,7 @@ import definePlugin, { OptionType } from "@utils/types";
 const settings = definePluginSettings({
     blockedWords: {
         type: OptionType.STRING,
-        description: "Strings not to capitilise (seperate with a comma)",
+        description: "Strings not to capitalise (separate with a comma)",
         default: "http, https, ok",
     },
 });

@@ -17,7 +17,7 @@ const settings = definePluginSettings({
     },
     open: {
         type: OptionType.BOOLEAN,
-        description: "opened by default",
+        description: "Opened by default",
         default: false,
         onChange(value) {
             buttonsVisible = value;

@@ -29,7 +29,7 @@ const settings = definePluginSettings({
     },
     youtubeDescription: {
         type: OptionType.BOOLEAN,
-        description: "Adds descriptions to youtube video embeds",
+        description: "Adds descriptions to YouTube video embeds",
         default: false,
         restartNeeded: true,
         onChange(enabled) {

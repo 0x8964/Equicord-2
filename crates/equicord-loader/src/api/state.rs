@@ -1056,11 +1056,13 @@ pub fn ingest(event: &str, data_json: &str) {
 
 /// A guild split into its fields, so a reader of its name does not parse its members.
 pub fn guild(id: &str) -> Option<Arc<LazyObject>> {
-    with_state(|s| s.guilds.get(id)?.object()).flatten()
+    with_state(|s| s.guilds.get(id).cloned()).flatten()?.object()
 }
 
 pub fn guilds() -> Vec<Arc<LazyObject>> {
-    with_state(|s| s.guilds.values().filter_map(LazyText::object).collect()).unwrap_or_default()
+    // Splitting every guild takes a while on a large account, so it happens after the lock is released.
+    let guilds: Vec<_> = with_state(|s| s.guilds.values().cloned().collect()).unwrap_or_default();
+    guilds.iter().filter_map(LazyText::object).collect()
 }
 
 fn direct_message<'a>(state: &'a ClientState, user_id: &str) -> Option<&'a str> {

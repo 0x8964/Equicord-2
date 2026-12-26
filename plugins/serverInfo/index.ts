@@ -25,7 +25,7 @@ const settings = definePluginSettings({
         options: [
             { label: "Username", value: "username" },
             { label: "Display Name", value: "displayname", default: true },
-            { label: "Dont Sort", value: "none" },
+            { label: "Don't Sort", value: "none" },
         ],
     },
 });

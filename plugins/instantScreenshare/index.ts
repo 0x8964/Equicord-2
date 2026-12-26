@@ -75,7 +75,7 @@ const settings = definePluginSettings({
     },
     keybindScreenshare: {
         type: OptionType.BOOLEAN,
-        description: "Screenshare by keybind in discord keybind settings",
+        description: "Screenshare by keybind in Discord keybind settings",
         restartNeeded: true,
         default: false,
     },

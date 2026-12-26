@@ -75,7 +75,7 @@ definePlugin({
     commands: [
         {
             name: "googlethat",
-            description: "send a search engine link",
+            description: "Send a search engine link",
             options: [
                 {
                     name: "input",

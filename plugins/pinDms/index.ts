@@ -53,7 +53,7 @@ const settings = definePluginSettings({
     canCollapseDmSection: {
         displayName: "Can Collapse DM Section",
         type: OptionType.BOOLEAN,
-        description: "Allow uncategorised DMs section to be collapsable",
+        description: "Allow uncategorised DMs section to be collapsible",
         default: false,
     },
     dmSectionCollapsed: {

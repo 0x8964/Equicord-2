@@ -16,7 +16,7 @@ const settings = definePluginSettings({
     },
     offlineRemovals: {
         type: OptionType.BOOLEAN,
-        description: "Notify you when starting discord if you were removed while offline.",
+        description: "Notify you when starting Discord if you were removed while offline.",
         default: true,
     },
     friends: {

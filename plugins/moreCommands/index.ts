@@ -507,7 +507,7 @@ const coreCommands: Equicord.SlashCommand[] = [
     },
     {
         name: "uwuify",
-        description: "uwuifies your messages",
+        description: "Uwuifies your messages",
         usage: "/uwuify <message>",
         execute(ctx) {
             const arg = ctx.rawArgs.trim();

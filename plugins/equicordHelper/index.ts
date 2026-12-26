@@ -56,7 +56,7 @@ function extractPluginLinks(msg: Record<string, any>): { name: string; url: stri
 
 definePlugin({
     name: "EquicordHelper",
-    description: "Used to provide support and fix discord caused crashes.",
+    description: "Used to provide support and fix Discord caused crashes.",
     tags: ["Utility"],
     authors: [Devs.thororen, Devs.nyx, EquicordDevs.Naibuu],
     required: true,
